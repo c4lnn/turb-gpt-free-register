@@ -968,5 +968,316 @@ class WreqExceptionMappingTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), "body stream failed")
 
 
+class _Http2StreamServer:
+    """最小纯标准库 HTTP/2 TLS 服务端，用于验证 stream=True 的连接复用与取消帧。"""
+
+    def __init__(self):
+        cert_pem, key_pem = _fixture_keypair()
+        self._cert_dir = tempfile.TemporaryDirectory(prefix="wreq-h2-")
+        cert_path = os.path.join(self._cert_dir.name, "cert.pem")
+        key_path = os.path.join(self._cert_dir.name, "key.pem")
+        with open(cert_path, "wb") as handle:
+            handle.write(cert_pem)
+        with open(key_path, "wb") as handle:
+            handle.write(key_pem)
+        self._ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self._ctx.load_cert_chain(cert_path, key_path)
+        self._ctx.set_alpn_protocols(["h2", "http/1.1"])
+        self._release = threading.Event()
+        self._rst_received = threading.Event()
+        self._lock = threading.Lock()
+        self.connections = 0
+        self.stream_ids = []
+        self.rst_streams = []
+        self._sock = socket.socket()
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.listen(8)
+        self.port = self._sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    @staticmethod
+    def _frame(ftype, flags, sid, payload):
+        return struct.pack(">I", len(payload))[1:] + bytes([ftype, flags]) + struct.pack(">I", sid) + payload
+
+    @staticmethod
+    def _hpack_hdr(name, value):
+        nb, vb = name.encode("ascii"), value.encode("ascii")
+        return bytes([0x00, len(nb)]) + nb + bytes([len(vb)]) + vb
+
+    @staticmethod
+    def _read_frame(sock):
+        hdr = b""
+        while len(hdr) < 9:
+            chunk = sock.recv(9 - len(hdr))
+            if not chunk:
+                return None
+            hdr += chunk
+        length = int.from_bytes(hdr[:3], "big")
+        ftype, flags = hdr[3], hdr[4]
+        sid = struct.unpack(">I", hdr[5:9])[0] & 0x7FFFFFFF
+        body = b""
+        while len(body) < length:
+            chunk = sock.recv(length - len(body))
+            if not chunk:
+                return None
+            body += chunk
+        return ftype, flags, sid, body
+
+    def _serve(self):
+        while not self._release.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except OSError:
+                break
+            with self._lock:
+                self.connections += 1
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn):
+        try:
+            conn.settimeout(10)
+            tls = self._ctx.wrap_socket(conn, server_side=True)
+            preface = b""
+            while len(preface) < 24:
+                chunk = tls.recv(24 - len(preface))
+                if not chunk:
+                    return
+                preface += chunk
+            if preface != b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n":
+                return
+            tls.sendall(self._frame(4, 0, 0, b""))
+            while not self._release.is_set():
+                frame = self._read_frame(tls)
+                if frame is None:
+                    break
+                ftype, flags, sid, body = frame
+                if ftype == 4 and not (flags & 1):
+                    tls.sendall(self._frame(4, 1, 0, b""))
+                elif ftype == 1:
+                    with self._lock:
+                        self.stream_ids.append(sid)
+                        req_no = len(self.stream_ids)
+                    if req_no == 1:
+                        # 第 1 个流返回 200 + Set-Cookie + 未结束 DATA 分片，模拟流式 SSR 落地页。
+                        hdr_block = (
+                            bytes([0x88])
+                            + self._hpack_hdr("set-cookie", "__Secure-next-auth.session-token=tok123; Path=/; HttpOnly")
+                            + self._hpack_hdr("content-type", "text/html; charset=utf-8")
+                        )
+                        tls.sendall(self._frame(1, 4, sid, hdr_block))
+                        tls.sendall(self._frame(0, 0, sid, b"<html>streaming-" * 200))
+                    else:
+                        hdr_block = bytes([0x88]) + self._hpack_hdr("content-type", "application/json")
+                        tls.sendall(self._frame(1, 4, sid, hdr_block))
+                        tls.sendall(self._frame(0, 1, sid, b'{"accessToken":"at_h2"}'))
+                elif ftype == 3 and len(body) == 4:
+                    with self._lock:
+                        self.rst_streams.append((sid, struct.unpack(">I", body)[0]))
+                    self._rst_received.set()
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close(self):
+        self._release.set()
+        self._sock.close()
+        self._thread.join(timeout=5)
+        self._cert_dir.cleanup()
+
+
+class WreqStreamTests(unittest.TestCase):
+    """``WreqSession.request(stream=True)`` 的省流跳过、Cookie 保留与连接复用。"""
+
+    def test_stream_true_skips_chunked_200_body_and_preserves_cookies(self):
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                if self.path == "/cb":
+                    self.send_response(302)
+                    self.send_header("Location", "/landing")
+                    self.send_header("Set-Cookie", "hop_cookie=from_cb; Path=/; HttpOnly")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Set-Cookie", "landing_cookie=from_home; Path=/; HttpOnly")
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                chunk = b"<html>stream-chunk</html>"
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                self.wfile.flush()
+                self.close_connection = True
+                # 故意不写终结块 0\r\n\r\n，直接关闭连接；stream=True 不读正文故不报截断错。
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        session = WreqSession("chrome152", default_headers=False)
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            resp = session.get(origin + "/cb", stream=True)
+            self.assertEqual(resp.status_code, 200)
+            self.assertEqual(resp.url, origin + "/landing")
+            self.assertEqual(resp.content, b"")
+            self.assertEqual(resp.text, "")
+            self.assertEqual(session.cookies.get("hop_cookie"), "from_cb")
+            self.assertEqual(session.cookies.get("landing_cookie"), "from_home")
+            self.assertEqual(resp.cookies.get("landing_cookie"), "from_home")
+        finally:
+            session.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_stream_true_h2_over_proxy_reuses_connection_without_truncation_error(self):
+        target = _Http2StreamServer()
+        proxy = _FaultProxy(target)
+        session = proxy.make_session(_fixture_keypair()[0], timeout=5.0)
+        self.addCleanup(proxy.close)
+        self.addCleanup(target.close)
+        self.addCleanup(session.close)
+
+        base = f"https://127.0.0.1:{target.port}"
+        landing = session.get(base + "/", stream=True)
+        self.assertEqual(landing.status_code, 200)
+        self.assertEqual(landing.content, b"")
+        self.assertEqual(session.cookies.get("__Secure-next-auth.session-token"), "tok123")
+
+        sess_resp = session.get(base + "/api/auth/session")
+        self.assertEqual(sess_resp.status_code, 200)
+        self.assertEqual(sess_resp.json(), {"accessToken": "at_h2"})
+        self.assertEqual(proxy.connects, 1)
+        self.assertEqual(target.connections, 1)
+        self.assertEqual(target.stream_ids, [1, 3])
+        self.assertTrue(target._rst_received.wait(timeout=2.0))
+        self.assertIn((1, 8), target.rst_streams)
+
+    def test_stream_true_reads_full_error_body_for_403_and_500(self):
+        statuses_and_bodies = [
+            (403, b'{"error":"cf_blocked"}'),
+            (500, b'{"error":"internal_failure"}'),
+        ]
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                idx = 0 if self.path == "/403" else 1
+                status, payload = statuses_and_bodies[idx]
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        session = WreqSession("chrome152", default_headers=False)
+        try:
+            origin = f"http://127.0.0.1:{server.server_port}"
+            for path, (expected_status, expected_body) in zip(("/403", "/500"), statuses_and_bodies):
+                resp = session.get(origin + path, stream=True)
+                self.assertEqual(resp.status_code, expected_status)
+                self.assertEqual(resp.content, expected_body)
+        finally:
+            session.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_stream_true_truncated_error_body_still_raises_connection_error(self):
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                self.send_response(500)
+                self.send_header("Content-Length", "200")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b"partial-err")
+                self.wfile.flush()
+                self.close_connection = True
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        session = WreqSession("chrome152", default_headers=False, retry_max_attempts=0)
+        try:
+            with self.assertRaises(requests.ConnectionError):
+                session.get(f"http://127.0.0.1:{server.server_port}/err", stream=True)
+        finally:
+            session.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
+    def test_stream_true_retries_transient_failure_before_headers(self):
+        server = _FaultServer(["close_before_handshake"], default="ok", cookie="cf=ok; Path=/")
+        session = server.make_session()
+        self.addCleanup(server.close)
+        self.addCleanup(session.close)
+        with mock.patch("time.sleep") as sleep_mock:
+            resp = session.get(server.url, stream=True)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.content, b"")
+        self.assertEqual(server.connections, 2)
+        self.assertEqual(server.requests, 1)
+        self.assertEqual([c.args[0] for c in sleep_mock.call_args_list], [1.5])
+        self.assertEqual(session.cookies.get("cf"), "ok")
+
+    def test_stream_not_forwarded_and_unknown_kwargs_rejected(self):
+        session = WreqSession("chrome152", default_headers=False)
+        captured_kwargs = {}
+
+        class _Raw:
+            history = ()
+            url = "https://localhost/ok"
+            headers = ()
+
+            class status:
+                @staticmethod
+                def as_int():
+                    return 200
+
+            def bytes(self):
+                raise AssertionError("stream=True 200 不应调用 raw.bytes()")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        class _Client:
+            def request(self, method, url, **kwargs):
+                captured_kwargs.update(kwargs)
+                return _Raw()
+
+        session._client = _Client()
+        resp = session.get("https://localhost/ok", stream=True)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.content, b"")
+        self.assertNotIn("stream", captured_kwargs)
+        with self.assertRaises(TypeError):
+            session.get("https://localhost/ok", stream=True, unexpected_param=1)
+
+
 if __name__ == "__main__":
     unittest.main()

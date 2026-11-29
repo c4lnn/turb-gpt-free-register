@@ -11,6 +11,8 @@ import time
 from typing import Callable
 from urllib.parse import urlsplit
 
+from requests.exceptions import TooManyRedirects
+
 # 可按 WebUI 热改的配置，统一按模块属性读取
 from config import twofa as _twofa_cfg
 from config import email as _email_cfg
@@ -37,6 +39,7 @@ from core.openai.auth.openai_auth import (
     SentinelRequestError,
     build_sentinel_header,
     create_account,
+    extract_workspace_id,
     follow_authorize,
     generate_registration_password,
     get_auth_continue_url,
@@ -49,6 +52,7 @@ from core.openai.auth.openai_auth import (
     register_user,
     request_login_otp,
     request_sentinel_token,
+    select_workspace_continue_url,
     send_email_otp,
     validate_email_otp,
     verify_login_password,
@@ -57,12 +61,51 @@ from core.openai.auth.openai_auth import (
 from core.openai.auth.sentinel_runner import SentinelSDKError
 from core.openai.register.profile_utils import generate_random_birthday
 from core.openai.register.registration_preflight import registration_preflight
-from core.openai.transport.session import BrowserSession, HeaderProfile, close_browser_session
+from core.openai.transport.session import (
+    BrowserSession, HeaderProfile, close_browser_session, reset_retryable_circuit,
+)
 
 logger = logging.getLogger(__name__)
 
 _FINALIZE_SESSION_MAX_ATTEMPTS = 5
 _FINALIZE_SESSION_BACKOFF_BASE = 2.0
+
+
+def _retry_finalize_stage(
+    session: BrowserSession,
+    email: str,
+    stage_label: str,
+    fn: Callable[[], object],
+    *,
+    non_retryable: tuple[type[BaseException], ...] = (StopRequested, TooManyRedirects),
+):
+    """在单阶段内对可恢复失败执行有限退避重试，遇不可重试信号立即抛出。"""
+    last_exc: Exception | None = None
+    for attempt in range(1, _FINALIZE_SESSION_MAX_ATTEMPTS + 1):
+        try:
+            logger.info(
+                f"[登录态] {stage_label}：{email} "
+                f"(尝试 {attempt}/{_FINALIZE_SESSION_MAX_ATTEMPTS})"
+            )
+            return fn()
+        except non_retryable:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= _FINALIZE_SESSION_MAX_ATTEMPTS:
+                break
+            reset_retryable_circuit(session)
+            backoff = _FINALIZE_SESSION_BACKOFF_BASE ** (attempt - 1)
+            logger.warning(
+                f"[登录态] {stage_label}失败：{email}，"
+                f"{type(exc).__name__}: {str(exc)[:180]}，{backoff:.1f}s 后重试"
+            )
+            time.sleep(backoff)
+
+    raise RuntimeError(
+        f"OAuth 回调/拉取 Token 重试耗尽：{email}，"
+        f"最后错误：{type(last_exc).__name__ if last_exc else 'Unknown'}: {last_exc}"
+    ) from last_exc
 
 
 def _finalize_registration_session(
@@ -80,43 +123,42 @@ def _finalize_registration_session(
     create_account 返回只代表创建接口通过，真正可用必须等 chatgpt.com
     写入登录态 cookie 且 /api/auth/session 返回 accessToken。
     """
-    if not continue_url:
+    if not str(continue_url or "").strip():
         raise RuntimeError("create_account 响应缺少 continue_url，无法完成 OAuth 回调")
 
-    last_exc: Exception | None = None
-    for attempt in range(1, _FINALIZE_SESSION_MAX_ATTEMPTS + 1):
-        try:
-            logger.info(
-                f"[登录态] 完成 OAuth 回调并拉取 Token：{email} "
-                f"(尝试 {attempt}/{_FINALIZE_SESSION_MAX_ATTEMPTS})"
-            )
-            follow_oauth_callback(
-                session, continue_url, referer=callback_referer,
-                user_initiated=callback_user_initiated,
-                include_high_entropy=include_high_entropy,
-            )
-            human_delay("post_auth")
-            session_info = fetch_session(session, include_high_entropy=include_high_entropy)
-            access_token = session_info.get("accessToken")
-            if not access_token:
-                raise RuntimeError("session 响应缺少 accessToken")
-            logger.info(f"[登录态] 已拿到 accessToken：{email}")
-            return session_info, access_token
-        except Exception as exc:
-            last_exc = exc
-            if attempt >= _FINALIZE_SESSION_MAX_ATTEMPTS:
-                break
-            backoff = _FINALIZE_SESSION_BACKOFF_BASE ** (attempt - 1)
-            logger.warning(
-                f"[登录态] 回调或拉取 Token 失败：{email}，"
-                f"{type(exc).__name__}: {str(exc)[:180]}，{backoff:.1f}s 后重试"
-            )
-            time.sleep(backoff)
+    _retry_finalize_stage(
+        session,
+        email,
+        "跟随 OAuth 回调",
+        lambda: follow_oauth_callback(
+            session,
+            continue_url,
+            referer=callback_referer,
+            user_initiated=callback_user_initiated,
+            include_high_entropy=include_high_entropy,
+            raise_for_status=True,
+        ),
+        non_retryable=(StopRequested, TooManyRedirects, ValueError),
+    )
 
-    raise RuntimeError(
-        f"OAuth 回调/拉取 Token 重试耗尽：{email}，"
-        f"最后错误：{type(last_exc).__name__ if last_exc else 'Unknown'}: {last_exc}"
-    ) from last_exc
+    human_delay("post_auth")
+
+    def _fetch_access_token() -> tuple[dict, str]:
+        session_info = fetch_session(session, include_high_entropy=include_high_entropy)
+        access_token = session_info.get("accessToken")
+        if not access_token:
+            raise RuntimeError("session 响应缺少 accessToken")
+        return session_info, access_token
+
+    session_info, access_token = _retry_finalize_stage(
+        session,
+        email,
+        "拉取 Session Token",
+        _fetch_access_token,
+        non_retryable=(StopRequested, TooManyRedirects),
+    )
+    logger.info(f"[登录态] 已拿到 accessToken：{email}")
+    return session_info, access_token
 
 
 def _prepare_persisted_email_registration(email: str) -> str | None:
@@ -553,6 +595,16 @@ def _run_registration_round(
                 state = create_account(
                     session, name, birthday, header, so_header, include_high_entropy=True,
                 )
+                if not get_auth_continue_url(state):
+                    workspace_id = extract_workspace_id(session)
+                    if workspace_id:
+                        next_url = select_workspace_continue_url(
+                            session,
+                            workspace_id,
+                            referer="https://auth.openai.com/",
+                            include_high_entropy=True,
+                        )
+                        state = {**(state if isinstance(state, dict) else {}), "continue_url": next_url}
                 callback_referer = "https://auth.openai.com/about-you"
             else:
                 session_info, access_token = _finalize_registration_session(

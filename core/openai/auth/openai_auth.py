@@ -4,12 +4,15 @@ OpenAI Auth 模块
 处理 auth.openai.com 域名下的注册请求（步骤4-5、7-8、10、12）
 以及 sentinel.openai.com 的 sentinel token 请求（步骤6、9、11）
 """
+import base64
 import json
 import logging
 import random
+import re
 import secrets
 import time
-from urllib.parse import urlparse, urljoin
+from collections.abc import Mapping
+from urllib.parse import parse_qs, urlparse, urljoin, urlsplit
 
 import pyotp
 
@@ -792,9 +795,163 @@ def _step_from_continue_url(continue_url: str) -> str:
         return "password"
     if "/about-you" in low_path:
         return "profile"
-    if host == "chatgpt.com" or "/authorize/continue" in low_path:
+    if host == "chatgpt.com" or "/authorize/continue" in low_path or "/workspace" in low_path:
         return "callback"
     return "unknown"
+
+
+_WORKSPACE_HTML_PATTERNS = (
+    re.compile(
+        r'(?:\\?["\'])(?:workspace_id|workspaceId)(?:\\?["\'])\s*:\s*(?:\\?["\'])([^"\'\\\s<>]+)(?:\\?["\'])',
+    ),
+    re.compile(
+        r'(?:\\?["\'])workspaces(?:\\?["\'])\s*:\s*\[\s*\{[^{}]*?(?:\\?["\'])id(?:\\?["\'])\s*:\s*(?:\\?["\'])([^"\'\\\s<>]+)(?:\\?["\'])',
+        re.DOTALL,
+    ),
+)
+
+
+def decode_jwt_segment(seg: str) -> dict:
+    """base64url 解码一个 JWT/cookie 段为 JSON dict（失败返回 {}）。"""
+    try:
+        text = str(seg or "").strip().strip('"')
+        if not text:
+            return {}
+        padding = "=" * (-len(text) % 4)
+        parsed = json.loads(base64.urlsafe_b64decode(text + padding))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+def read_session_cookie_values(session, cookie_name: str) -> list[str]:
+    """从 BrowserSession / WreqSession / requests 风格替身的 Cookie 容器收集同名非空值。"""
+    containers = []
+    inner = getattr(session, "session", None)
+    for candidate in (getattr(inner, "cookies", None), getattr(session, "cookies", None)):
+        if candidate is not None and all(candidate is not seen for seen in containers):
+            containers.append(candidate)
+
+    values: list[str] = []
+
+    def _push(val) -> None:
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if cleaned and cleaned not in values:
+                values.append(cleaned)
+
+    for cookies in containers:
+        jar = getattr(cookies, "jar", None)
+        iterable = jar if jar is not None else (None if isinstance(cookies, Mapping) else cookies)
+        if iterable is not None:
+            try:
+                for cookie in iterable:
+                    if getattr(cookie, "name", None) == cookie_name:
+                        _push(getattr(cookie, "value", None))
+            except Exception:
+                pass
+        getter = getattr(cookies, "get", None)
+        if callable(getter):
+            try:
+                _push(getter(cookie_name))
+            except Exception:
+                pass
+    return values
+
+
+def _extract_workspace_id_from_cookie(session) -> str:
+    for raw in read_session_cookie_values(session, "oai-client-auth-session"):
+        for seg in raw.split(".")[:2]:
+            payload = decode_jwt_segment(seg)
+            if not payload:
+                continue
+            wid = str(payload.get("workspace_id") or "").strip()
+            if wid:
+                return wid
+            workspaces = payload.get("workspaces") or []
+            if isinstance(workspaces, list) and workspaces and isinstance(workspaces[0], dict):
+                wid = str(workspaces[0].get("id") or "").strip()
+                if wid:
+                    return wid
+    return ""
+
+
+def extract_workspace_id(session, *, url: str = "", html_text: str = "") -> str:
+    """按 Cookie → URL query → HTML 正文的优先级提取 workspace_id。"""
+    wid = _extract_workspace_id_from_cookie(session)
+    if wid:
+        return wid
+
+    if url:
+        try:
+            qs = parse_qs(urlsplit(str(url)).query)
+        except Exception:
+            qs = {}
+        for key in ("workspace_id", "id"):
+            for candidate in qs.get(key) or ():
+                cleaned = str(candidate or "").strip()
+                if cleaned:
+                    return cleaned
+
+    if html_text:
+        text = str(html_text)
+        for pattern in _WORKSPACE_HTML_PATTERNS:
+            match = pattern.search(text)
+            if match:
+                cleaned = str(match.group(1) or "").strip()
+                if cleaned:
+                    return cleaned
+    return ""
+
+
+def select_workspace_continue_url(
+    session,
+    workspace_id: str,
+    *,
+    referer: str = "https://auth.openai.com/",
+    include_high_entropy: bool = False,
+) -> str:
+    """提交工作区选择请求，返回相对 https://auth.openai.com 补全后的下一跳 URL。"""
+    wid = str(workspace_id or "").strip()
+    if not wid:
+        raise ValueError("workspace_id 为空，无法选择工作区")
+
+    url = "https://auth.openai.com/api/accounts/workspace/select"
+    headers = session.get_auth_headers(
+        referer=referer, include_high_entropy=include_high_entropy,
+    )
+    resp = session.post(
+        url, headers=headers, data=json.dumps({"workspace_id": wid}), allow_redirects=False,
+    )
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status >= 400:
+        logger.error("[Workspace] workspace/select 失败: status=%s", status)
+        raise_for_status = getattr(resp, "raise_for_status", None)
+        if callable(raise_for_status):
+            raise_for_status()
+        raise RuntimeError(f"workspace/select 失败: HTTP {status}")
+
+    next_url = ""
+    resp_headers = getattr(resp, "headers", None) or {}
+    if hasattr(resp_headers, "items"):
+        for key, value in resp_headers.items():
+            if str(key).lower() == "location" and str(value or "").strip():
+                next_url = str(value).strip()
+                break
+    if not next_url:
+        try:
+            data = resp.json()
+        except Exception:
+            data = {}
+        if isinstance(data, dict):
+            for key in ("continue_url", "redirect_url", "url", "next", "location"):
+                candidate = data.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    next_url = candidate.strip()
+                    break
+    if not next_url:
+        raise RuntimeError(f"workspace/select 响应缺少下一跳地址: status={status}")
+    return urljoin("https://auth.openai.com", next_url)
 
 
 def get_auth_step(result) -> str:

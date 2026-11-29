@@ -43,7 +43,9 @@ from core.infra.humanize import delay as human_delay
 from core.openai.auth.openai_auth import (
     _is_transient_network_error,
     _extract_error_code,
+    decode_jwt_segment as _decode_jwt_segment,
     detect_account_unusable_response_body,
+    read_session_cookie_values,
     AccountUnusableError,
     request_sentinel_token,
     build_sentinel_header,
@@ -714,15 +716,6 @@ def _extract_code(location: str, state: str) -> str:
     return code
 
 
-def _decode_jwt_segment(seg: str) -> dict:
-    """base64url 解码一个 JWT/cookie 段为 JSON dict（失败返回 {}）。"""
-    try:
-        padding = "=" * (-len(seg) % 4)
-        return json.loads(base64.urlsafe_b64decode(seg + padding))
-    except Exception:
-        return {}
-
-
 def _post_json(session: BrowserSession, url: str, payload: dict, referer: str,
                sentinel_header: str | None = None, so_header: str | None = None):
     """统一发 /api/accounts/* 的 JSON POST。"""
@@ -1011,21 +1004,8 @@ def _get_workspace_id(session: BrowserSession) -> str:
     从 oai-client-auth-session cookie 解出 workspaces[0].id。
     cookie 形如 base64payload.sig.sig，取第一段 base64 解码后的 JSON。
     """
-    raw = None
-    try:
-        # 原生 Cookie Jar
-        for c in session.session.cookies.jar:
-            if c.name == "oai-client-auth-session":
-                raw = c.value
-                break
-    except Exception:
-        pass
-    if not raw:
-        # 退而求其次：从 cookies 字典拿
-        try:
-            raw = session.session.cookies.get("oai-client-auth-session")
-        except Exception:
-            raw = None
+    values = read_session_cookie_values(session, "oai-client-auth-session")
+    raw = values[0] if values else None
     if not raw:
         raise RuntimeError("[Codex] 找不到 oai-client-auth-session cookie，无法取 workspace_id")
 

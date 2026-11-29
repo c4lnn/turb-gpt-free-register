@@ -183,6 +183,7 @@ class WreqSession:
         options["redirect"] = (self._wreq.redirect.Policy.limited(30)
                                if kwargs.pop("allow_redirects", True)
                                else self._wreq.redirect.Policy.none())
+        stream = bool(kwargs.pop("stream", False))
         proxies = kwargs.pop("proxies", self.proxies) or {}
         proxy = proxies.get(urlparse(url).scheme) or proxies.get("all")
         if proxy:
@@ -203,7 +204,10 @@ class WreqSession:
                         response.headers = CaseInsensitiveDict(
                             (bytes(k).decode("ascii"), bytes(v).decode("latin-1"))
                             for k, v in raw.headers)
-                        response._content = bytes(raw.bytes())
+                        if stream and response.status_code < 400:
+                            response._content = b""
+                        else:
+                            response._content = bytes(raw.bytes())
                         response._content_consumed = True
                         response.encoding = get_encoding_from_headers(response.headers)
                         response.cookies = self.cookies.jar

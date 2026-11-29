@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """注册编排的资料分流、初始化错误及任务资源边界。"""
+import base64
 import os
 import tempfile
 import json
@@ -7,8 +8,9 @@ import unittest
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 import requests
+from requests.exceptions import TooManyRedirects
 
 from core.openai.codex import codex_oauth
 from core.openai.auth import chatgpt_auth, openai_auth
@@ -800,6 +802,194 @@ class RegistrationPipelineTests(unittest.TestCase):
         self.assertFalse(result["registration"]["authenticated"])
         self.assertEqual(result["registration"]["credential_persistence"], "saved")
         self.assertFalse(db.get_account_credentials("user@example.com")["complete"])
+
+    def test_finalize_registration_session_retries_callback_with_circuit_reset_and_raise_for_status(self):
+        session = _Session()
+        session.blocked_until = 9999999999.0
+        session.blocked_reason = "HTTP 403 from callback"
+        session.reset_circuit_breaker = Mock(wraps=session.reset_circuit_breaker)
+        session_info = {
+            "accessToken": "final-at",
+            "user": {"id": "u1", "email": "user@example.com"},
+            "account": {"id": "a1", "planType": "free"},
+            "expires": "2030-01-01T00:00:00Z",
+        }
+        with patch.object(
+            registration, "follow_oauth_callback",
+            side_effect=[RuntimeError("HTTP 403"), TimeoutError("timed out"), "https://chatgpt.com/"],
+        ) as callback, patch.object(
+            registration, "human_delay",
+        ) as delay, patch.object(
+            registration, "fetch_session", return_value=session_info,
+        ) as fetch, patch.object(
+            registration.time, "sleep",
+        ) as sleep:
+            info, token = registration._finalize_registration_session(
+                session, "https://auth.openai.com/authorize/continue?s=1", "user@example.com",
+                callback_referer="https://auth.openai.com/", callback_user_initiated=False,
+                include_high_entropy=True,
+            )
+
+        self.assertEqual(info, session_info)
+        self.assertEqual(token, "final-at")
+        self.assertEqual(callback.call_count, 3)
+        for c in callback.call_args_list:
+            self.assertTrue(c.kwargs["raise_for_status"])
+            self.assertEqual(c.kwargs["referer"], "https://auth.openai.com/")
+            self.assertFalse(c.kwargs["user_initiated"])
+            self.assertTrue(c.kwargs["include_high_entropy"])
+        self.assertEqual(session.reset_circuit_breaker.call_count, 2)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1.0, 2.0])
+        delay.assert_called_once_with("post_auth")
+        fetch.assert_called_once_with(session, include_high_entropy=True)
+
+    def test_finalize_registration_session_retries_only_fetch_session_without_replaying_callback(self):
+        session = _Session()
+        session.reset_circuit_breaker = Mock(wraps=session.reset_circuit_breaker)
+        session_info = {
+            "accessToken": "final-at",
+            "user": {"id": "u1", "email": "user@example.com"},
+            "account": {"id": "a1", "planType": "free"},
+            "expires": "2030-01-01T00:00:00Z",
+        }
+        with patch.object(
+            registration, "follow_oauth_callback", return_value="https://chatgpt.com/",
+        ) as callback, patch.object(
+            registration, "human_delay",
+        ) as delay, patch.object(
+            registration, "fetch_session",
+            side_effect=[TimeoutError("502"), {"user": {}}, session_info],
+        ) as fetch, patch.object(
+            registration.time, "sleep",
+        ) as sleep:
+            info, token = registration._finalize_registration_session(
+                session, "https://auth.openai.com/authorize/continue?s=1", "user@example.com",
+            )
+
+        self.assertEqual(info, session_info)
+        self.assertEqual(token, "final-at")
+        callback.assert_called_once()
+        delay.assert_called_once_with("post_auth")
+        self.assertEqual(fetch.call_count, 3)
+        self.assertEqual(session.reset_circuit_breaker.call_count, 2)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1.0, 2.0])
+
+    def test_finalize_registration_session_non_retryable_and_exhaustion_boundaries(self):
+        session = _Session()
+        session.reset_circuit_breaker = Mock(wraps=session.reset_circuit_breaker)
+
+        # 空 continue_url 立即失败且不重试。
+        with patch.object(registration, "follow_oauth_callback") as callback, \
+                patch.object(registration.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "缺少 continue_url"):
+                registration._finalize_registration_session(session, "   ", "user@example.com")
+        callback.assert_not_called()
+        sleep.assert_not_called()
+
+        # TooManyRedirects 与 StopRequested 在阶段 1 立即抛出。
+        for exc in (TooManyRedirects("too many"), job_context.StopRequested("stop-1")):
+            with self.subTest(stage=1, exc=type(exc).__name__), \
+                    patch.object(registration, "follow_oauth_callback", side_effect=exc) as cb, \
+                    patch.object(registration.time, "sleep") as sleep:
+                session.reset_circuit_breaker.reset_mock()
+                with self.assertRaises(type(exc)):
+                    registration._finalize_registration_session(
+                        session, "https://auth.openai.com/authorize/continue", "user@example.com",
+                    )
+                cb.assert_called_once()
+                sleep.assert_not_called()
+                session.reset_circuit_breaker.assert_not_called()
+
+        # StopRequested 在 post_auth 阶段立即穿透，不进入 fetch_session。
+        with patch.object(registration, "follow_oauth_callback", return_value="https://chatgpt.com/"), \
+                patch.object(registration, "human_delay", side_effect=job_context.StopRequested("stop-delay")), \
+                patch.object(registration, "fetch_session") as fetch:
+            with self.assertRaises(job_context.StopRequested):
+                registration._finalize_registration_session(
+                    session, "https://auth.openai.com/authorize/continue", "user@example.com",
+                )
+        fetch.assert_not_called()
+
+        # StopRequested / TooManyRedirects 在阶段 2 立即抛出且不重放回调。
+        for exc in (job_context.StopRequested("stop-2"), TooManyRedirects("session redirects")):
+            with self.subTest(stage=2, exc=type(exc).__name__), \
+                    patch.object(registration, "follow_oauth_callback", return_value="https://chatgpt.com/") as cb, \
+                    patch.object(registration, "human_delay"), \
+                    patch.object(registration, "fetch_session", side_effect=exc) as fetch, \
+                    patch.object(registration.time, "sleep") as sleep:
+                session.reset_circuit_breaker.reset_mock()
+                with self.assertRaises(type(exc)):
+                    registration._finalize_registration_session(
+                        session, "https://auth.openai.com/authorize/continue", "user@example.com",
+                    )
+                cb.assert_called_once()
+                fetch.assert_called_once()
+                sleep.assert_not_called()
+                session.reset_circuit_breaker.assert_not_called()
+
+        # 阶段 2 耗尽仍保持既有异常语义，且不重放回调。
+        with patch.object(registration, "follow_oauth_callback", return_value="https://chatgpt.com/") as cb, \
+                patch.object(registration, "human_delay"), \
+                patch.object(registration, "fetch_session", side_effect=TimeoutError("still down")) as fetch, \
+                patch.object(registration.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "OAuth 回调/拉取 Token 重试耗尽") as caught:
+                registration._finalize_registration_session(
+                    session, "https://auth.openai.com/authorize/continue", "user@example.com",
+                )
+        self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+        cb.assert_called_once()
+        self.assertEqual(fetch.call_count, 5)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1.0, 2.0, 4.0, 8.0])
+
+    def test_create_account_missing_continue_url_uses_cookie_workspace_select_or_fails_without_reauth(self):
+        payload = base64.urlsafe_b64encode(json.dumps({"workspaces": [{"id": "ws-cookie"}]}).encode()).decode().rstrip("=")
+        with self._pipeline({"page": {"type": "about_you"}, "continue_url": "/about-you"}) as (session, _), \
+                patch.object(registration, "create_account", return_value={}), \
+                patch.object(registration, "_finalize_registration_session", return_value=({
+                    "user": {"id": "u1", "email": "user@example.com"},
+                    "account": {"planType": "free"}, "expires": "2030-01-01T00:00:00Z",
+                }, "ws-access")) as finalize:
+            session.oai_session_id = "sess-ws"
+            session.datadog_trace_id = "1"
+            session.datadog_parent_id = "2"
+            session.session = SimpleNamespace(cookies={"oai-client-auth-session": f"{payload}.sig.sig"})
+            session.post = Mock(return_value=SimpleNamespace(
+                status_code=200,
+                headers={},
+                json=lambda: {"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=ws"},
+            ))
+            result = self._run()
+
+        self.assertTrue(result["success"], msg=result)
+        session.post.assert_called_once()
+        self.assertEqual(session.post.call_args.args[0], "https://auth.openai.com/api/accounts/workspace/select")
+        self.assertEqual(json.loads(session.post.call_args.kwargs["data"]), {"workspace_id": "ws-cookie"})
+        self.assertIn("sec-ch-ua-full-version", session.post.call_args.kwargs["headers"])
+        self.assertEqual(finalize.call_args.args[1], "https://chatgpt.com/api/auth/callback/openai?code=ws")
+
+        # 无可用 workspace_id 且缺少 continue_url 时按原边界失败；existing 不补 _reauthorize_for_session。
+        with self._pipeline({"page": {"type": "about_you"}, "continue_url": "/about-you"}) as (empty_sess, _), \
+                patch.object(registration, "create_account", return_value={}):
+            empty_sess.session = SimpleNamespace(cookies={})
+            empty_sess.post = Mock()
+            failed = self._run()
+        self.assertFalse(failed["success"])
+        self.assertEqual(failed["error_code"], "auth_step_unknown")
+        empty_sess.post.assert_not_called()
+
+        finalize = registration._finalize_registration_session
+        db.insert_account(
+            email="user@example.com", access_token="old-token",
+            extra={"registration_password": "stored-password"},
+        )
+        with self._pipeline({}, kind="existing") as (existing_sess, _), \
+                patch.object(registration, "_finalize_registration_session", finalize), \
+                patch.object(registration, "verify_login_password", return_value={"page": {"type": "external_url"}}):
+            existing_sess.get = Mock()
+            existing_failed = self._run()
+        self.assertFalse(existing_failed["success"])
+        self.assertIn("缺少 continue_url", existing_failed["error"])
+        existing_sess.get.assert_not_called()
 
     def test_codex_failure_does_not_affect_saved_registration(self):
         with self._pipeline({"continue_url": "https://chatgpt.com/api/auth/callback/openai"}), \

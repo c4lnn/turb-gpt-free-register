@@ -178,6 +178,52 @@ class AccountLivenessTests(unittest.TestCase):
         self.assertEqual(callback.call_count, 2)
         fetch.assert_called_once_with(session)
 
+    def test_follow_continue_and_fetch_uses_manual_hops_cross_site_headers_and_workspace_select(self):
+        session = BrowserSession.__new__(BrowserSession)
+        session.browser_profile = {
+            "user_agent": "Synthetic Chrome/152.0.0.0",
+            "accept_language": "en-US,en;q=0.9",
+            "send_client_hints": True,
+            "sec_ch_ua": '"Chromium";v="152"',
+            "sec_ch_ua_mobile": "?0",
+            "sec_ch_ua_platform": '"macOS"',
+        }
+        session.device_id = "dev-live"
+        session.oai_session_id = "sess-live"
+        session.datadog_origin = "rum"
+        session.datadog_trace_id = "11"
+        session.datadog_parent_id = "22"
+        session.document_navigation_id = "doc-live"
+        session.session = SimpleNamespace(cookies={})
+        session.get = MagicMock(side_effect=[
+            SimpleNamespace(status_code=302, headers={"Location": "https://auth.openai.com/workspace?id=ws-live"}),
+            SimpleNamespace(status_code=200, headers={}, url="https://auth.openai.com/workspace?id=ws-live", text=""),
+            SimpleNamespace(status_code=302, headers={"Location": "/"}),
+            SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+            SimpleNamespace(status_code=200, headers={}, text="",
+                            json=lambda: {"accessToken": "live-at"}, raise_for_status=lambda: None),
+        ])
+        session.post = MagicMock(return_value=SimpleNamespace(
+            status_code=200, headers={},
+            json=lambda: {"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=live"},
+        ))
+
+        result = liveness._follow_continue_and_fetch(
+            session,
+            "https://auth.openai.com/authorize/continue?state=live",
+            referer="https://auth.openai.com/email-verification",
+        )
+
+        self.assertEqual(result["accessToken"], "live-at")
+        cb_calls = session.get.call_args_list[:4]
+        self.assertEqual([c.kwargs["allow_redirects"] for c in cb_calls], [False, False, False, False])
+        self.assertEqual([c.kwargs["headers"].get("sec-fetch-user") for c in cb_calls], ["?1", None, None, None])
+        self.assertEqual([c.kwargs["headers"]["sec-fetch-site"] for c in cb_calls],
+                         ["same-origin", "same-origin", "cross-site", "cross-site"])
+        self.assertEqual([c.kwargs.get("stream") for c in cb_calls], [None, None, True, True])
+        session.post.assert_called_once()
+        self.assertEqual(json.loads(session.post.call_args.kwargs["data"]), {"workspace_id": "ws-live"})
+
     def test_fingerprint_identity_is_pinned_when_session_is_recreated_in_one_attempt(self):
         state = {}
         first = MagicMock()

@@ -190,9 +190,39 @@ def _append_batch_archive(
     return folder
 
 
+_CALLBACK_REDIRECT_STATUSES = (301, 302, 303, 307, 308)
+_STREAM_SKIP_EXCLUDED_PATHS = ("/workspace", "/consent", "/sign-in-with-chatgpt/")
+
+
+def _is_chatgpt_url(url: str) -> bool:
+    return (urlparse(str(url or "")).hostname or "").lower() == "chatgpt.com"
+
+
+def _should_stream_callback_target(url: str) -> bool:
+    parsed = urlparse(str(url or ""))
+    if (parsed.hostname or "").lower() != "chatgpt.com":
+        return False
+    low_path = (parsed.path or "").lower()
+    return not any(token in low_path for token in _STREAM_SKIP_EXCLUDED_PATHS)
+
+
+def _header_get_case_insensitive(headers, name: str) -> str:
+    if not headers:
+        return ""
+    target = name.lower()
+    if hasattr(headers, "items"):
+        for key, value in headers.items():
+            if str(key).lower() == target:
+                text = str(value or "").strip()
+                if text:
+                    return text
+    return ""
+
+
 def follow_oauth_callback(
     session: BrowserSession, continue_url: str, referer: str = "https://auth.openai.com/about-you",
     *, user_initiated: bool = True, include_high_entropy: bool = False,
+    raise_for_status: bool = False,
 ) -> str:
     """
     步骤12.5: 跟随 create_account 返回的 continue_url，完成 OAuth 回调。
@@ -210,30 +240,72 @@ def follow_oauth_callback(
     if not continue_url:
         raise ValueError("continue_url 为空，无法完成 OAuth 回调")
 
+    from core.openai.auth.openai_auth import extract_workspace_id, select_workspace_continue_url
+
     logger.info("[OAuth回调] 跟随 continue_url 完成 OAuth 回调...")
     current_url = continue_url
+    resp = None
     for redirect_count in range(31):
-        # 注册收尾按每跳目标重建 Fetch Site；其他调用保留自动重定向语义。
-        if str(current_url).startswith("https://chatgpt.com"):
+        # 仅首跳携带调用入口指定的 user_initiated；3xx/选区后续跳固定关闭。
+        hop_user_initiated = bool(user_initiated) if redirect_count == 0 else False
+        if _is_chatgpt_url(current_url):
             headers = session.get_chatgpt_navigate_headers(
-                referer=referer, user_initiated=user_initiated, include_high_entropy=include_high_entropy,
+                referer=referer, user_initiated=hop_user_initiated,
+                include_high_entropy=include_high_entropy,
             )
         else:
             headers = session.get_auth_navigate_headers(
-                referer=referer, user_initiated=user_initiated, include_high_entropy=include_high_entropy,
+                referer=referer, user_initiated=hop_user_initiated,
+                include_high_entropy=include_high_entropy,
             )
-        resp = session.get(current_url, headers=headers, allow_redirects=user_initiated)
-        if user_initiated or resp.status_code not in (301, 302, 303, 307, 308):
-            break
-        location = resp.headers.get("location")
-        if not location:
-            break
-        if redirect_count == 30:
-            raise TooManyRedirects("OAuth callback 重定向超过 30 次")
-        current_url = urljoin(current_url, location)
-    landing = urlparse(str(resp.url or ""))
+        get_kwargs = {"headers": headers, "allow_redirects": False}
+        if _should_stream_callback_target(current_url):
+            get_kwargs["stream"] = True
+        resp = session.get(current_url, **get_kwargs)
+
+        status_code = int(getattr(resp, "status_code", 0) or 0)
+        if status_code in _CALLBACK_REDIRECT_STATUSES:
+            location = _header_get_case_insensitive(getattr(resp, "headers", None), "location")
+            if not location:
+                break
+            if redirect_count == 30:
+                raise TooManyRedirects("OAuth callback 重定向超过 30 次")
+            current_url = urljoin(current_url, location)
+            continue
+
+        effective_url = str(getattr(resp, "url", "") or current_url)
+        effective_path = (urlparse(effective_url).path or "").lower()
+        if status_code == 200 and "/workspace" in effective_path:
+            if redirect_count == 30:
+                raise TooManyRedirects("OAuth callback 重定向超过 30 次")
+            workspace_id = extract_workspace_id(
+                session,
+                url=effective_url,
+                html_text=str(getattr(resp, "text", "") or ""),
+            )
+            if not workspace_id:
+                raise RuntimeError("OAuth 回调落入 /workspace 页面但无法提取 workspace_id")
+            select_referer = effective_url if effective_url.startswith("https://auth.openai.com") else "https://auth.openai.com/"
+            current_url = select_workspace_continue_url(
+                session,
+                workspace_id,
+                referer=select_referer,
+                include_high_entropy=include_high_entropy,
+            )
+            continue
+        break
+
+    status_code = int(getattr(resp, "status_code", 0) or 0)
+    if raise_for_status and status_code >= 400:
+        raise_fn = getattr(resp, "raise_for_status", None)
+        if callable(raise_fn):
+            raise_fn()
+        raise RuntimeError(f"OAuth callback 失败: HTTP {status_code}")
+
+    final_url = str(getattr(resp, "url", "") or current_url)
+    landing = urlparse(final_url)
     logger.info("[OAuth回调] 完成, 最终落点: %s%s", landing.netloc, landing.path)
-    return resp.url
+    return getattr(resp, "url", final_url)
 
 
 def fetch_session(session: BrowserSession, *, include_high_entropy: bool = False) -> dict:
@@ -252,6 +324,8 @@ def fetch_session(session: BrowserSession, *, include_high_entropy: bool = False
     headers = session.get_nextauth_headers(
         referer="https://chatgpt.com/", include_high_entropy=include_high_entropy,
     )
+    headers.pop("content-type", None)
+    headers.pop("Content-Type", None)
 
     logger.info("[Session] 拉取 ChatGPT session 信息...")
     resp = session.get(url, headers=headers)
@@ -585,10 +659,14 @@ def _exchange_new_token(session: BrowserSession, continue_url: str) -> str:
     步骤5: 跟随 continue_url 完成回调，再次拉 /api/auth/session 拿到新 accessToken
     （此时 token 内嵌的 pwd_auth_time 是新鲜的，2FA enroll 才会接受）。
     """
-    headers = session.get_auth_navigate_headers(referer="https://auth.openai.com/email-verification")
     logger.info("[2FA] 跟随 continue_url，刷新 session-token cookie...")
-    callback = session.get(continue_url, headers=headers, allow_redirects=True)
-    callback.raise_for_status()
+    follow_oauth_callback(
+        session,
+        continue_url,
+        referer="https://auth.openai.com/email-verification",
+        user_initiated=True,
+        raise_for_status=True,
+    )
 
     # 拿新的 accessToken
     new_session = fetch_session(session)

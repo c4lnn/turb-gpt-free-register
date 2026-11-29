@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
+import base64
 import json
 import uuid
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from requests.cookies import RequestsCookieJar, create_cookie
 
 from config import browser as browser_config
 import core.openai.auth.openai_auth as openai_auth
@@ -511,6 +514,37 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
             openai_auth.get_auth_step({
                 "page": {"type": "external_url"},
                 "continue_url": "https://evil.example/cb?code=x",
+            }),
+            "unknown",
+        )
+
+    def test_get_auth_step_workspace_and_conflict_rules(self):
+        self.assertEqual(
+            openai_auth.get_auth_step({"continue_url": "https://auth.openai.com/workspace"}),
+            "callback",
+        )
+        self.assertEqual(
+            openai_auth.get_auth_step({"continue_url": "/workspace?workspace_id=ws_1"}),
+            "callback",
+        )
+        self.assertEqual(
+            openai_auth.get_auth_step({
+                "page": {"type": "external_url"},
+                "continue_url": "https://auth.openai.com/workspace",
+            }),
+            "callback",
+        )
+        self.assertEqual(
+            openai_auth.get_auth_step({
+                "page": {"type": "mfa_challenge"},
+                "continue_url": "https://auth.openai.com/workspace",
+            }),
+            "unknown",
+        )
+        self.assertEqual(
+            openai_auth.get_auth_step({
+                "page": {"type": "external_url"},
+                "continue_url": "https://evil.example/workspace",
             }),
             "unknown",
         )
@@ -1385,6 +1419,122 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         self.assertEqual(self._probe_registration_navigation_id(session), "document-1")
         session.reset_circuit_breaker.assert_not_called()
         self.assertFalse(hasattr(session, "registration_authorize_state"))
+
+
+def _encode_jwt_part(payload: dict) -> str:
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+class WorkspaceHelperTests(unittest.TestCase):
+    def test_extract_workspace_id_priority_cookie_then_query_then_html(self):
+        jar = RequestsCookieJar()
+        jar.set_cookie(create_cookie(
+            "oai-client-auth-session",
+            f"{_encode_jwt_part({'workspace_id': 'ws-cookie-direct'})}.{_encode_jwt_part({'workspaces': [{'id': 'ws-seg1'}]})}.sig",
+            domain="auth.openai.com",
+        ))
+        cookie_session = SimpleNamespace(session=SimpleNamespace(cookies=SimpleNamespace(jar=jar)))
+        self.assertEqual(
+            openai_auth.extract_workspace_id(
+                cookie_session,
+                url="https://auth.openai.com/workspace?workspace_id=ws-query",
+                html_text='{"workspaceId":"ws-html"}',
+            ),
+            "ws-cookie-direct",
+        )
+
+        # 第一段无 workspace 时，解码第二段（workspaces[0].id）。
+        seg2_cookie = f"{_encode_jwt_part({'user': 'u'})}.{_encode_jwt_part({'workspaces': [{'id': 'ws-seg2'}]})}.sig"
+        seg2_session = SimpleNamespace(session=SimpleNamespace(cookies={"oai-client-auth-session": seg2_cookie}))
+        self.assertEqual(openai_auth.extract_workspace_id(seg2_session), "ws-seg2")
+
+        # 复用同一 Cookie 解析的 Codex _get_workspace_id 仍能读取第一段 workspaces[0].id。
+        codex_cookie = f"{_encode_jwt_part({'workspaces': [{'id': 'ws-codex'}]})}.sig.sig"
+        codex_jar = RequestsCookieJar()
+        codex_jar.set_cookie(create_cookie("oai-client-auth-session", codex_cookie, domain="auth.openai.com"))
+        codex_session = SimpleNamespace(session=SimpleNamespace(cookies=SimpleNamespace(jar=codex_jar)))
+        self.assertEqual(codex_oauth._get_workspace_id(codex_session), "ws-codex")
+
+        # 无 Cookie 时回退 query（workspace_id 优先于 id），且 query 优先于 HTML。
+        empty_session = SimpleNamespace(session=SimpleNamespace(cookies={}))
+        self.assertEqual(
+            openai_auth.extract_workspace_id(
+                empty_session,
+                url="https://auth.openai.com/workspace?id=ws-id&workspace_id=ws-wid",
+                html_text='{"workspace_id":"ws-html"}',
+            ),
+            "ws-wid",
+        )
+        self.assertEqual(
+            openai_auth.extract_workspace_id(
+                empty_session,
+                url="https://auth.openai.com/workspace?id=ws-only-id",
+                html_text='{"workspace_id":"ws-html"}',
+            ),
+            "ws-only-id",
+        )
+
+        # 无 Cookie/Query 时回退 HTML 正则（含转义 JSON 与 workspaces 数组）。
+        self.assertEqual(
+            openai_auth.extract_workspace_id(empty_session, html_text='<script>{"workspaceId":"ws-html-camel"}</script>'),
+            "ws-html-camel",
+        )
+        self.assertEqual(
+            openai_auth.extract_workspace_id(
+                empty_session,
+                html_text=r'self.__next_f.push([1,"{\"workspaces\":[{\"name\":\"Personal\",\"id\":\"ws-html-list\"}]}"])',
+            ),
+            "ws-html-list",
+        )
+        self.assertEqual(openai_auth.extract_workspace_id(empty_session, html_text="<html>no workspace</html>"), "")
+
+    def test_select_workspace_continue_url_headers_and_resolution(self):
+        class Session(_ProtocolSession):
+            def __init__(self, responses):
+                super().__init__()
+                self._responses = iter(responses)
+
+            def post(self, url, *, headers, data=None, allow_redirects=True):
+                self.posts.append((url, headers, data, allow_redirects))
+                return next(self._responses)
+
+        # 1) Location 优先并相对 auth.openai.com 补全；验证高熵开关透传与请求头字段。
+        for include_he in (False, True):
+            with self.subTest(include_high_entropy=include_he):
+                session = Session([
+                    SimpleNamespace(
+                        status_code=302,
+                        headers={"Location": "/authorize/continue?code=next"},
+                        json=lambda: {"continue_url": "https://chatgpt.com/ignored"},
+                    ),
+                ])
+                next_url = openai_auth.select_workspace_continue_url(
+                    session, "ws-123", referer="https://auth.openai.com/workspace",
+                    include_high_entropy=include_he,
+                )
+                self.assertEqual(next_url, "https://auth.openai.com/authorize/continue?code=next")
+                url, headers, body, allow_redirects = session.posts[0]
+                self.assertEqual(url, "https://auth.openai.com/api/accounts/workspace/select")
+                self.assertEqual(json.loads(body), {"workspace_id": "ws-123"})
+                self.assertFalse(allow_redirects)
+                self.assertEqual(headers["referer"], "https://auth.openai.com/workspace")
+                self.assertEqual(headers["origin"], "https://auth.openai.com")
+                self.assertEqual(headers["content-type"], "application/json")
+                self.assertEqual(headers["sec-fetch-site"], "same-origin")
+                self.assertEqual("sec-ch-ua-full-version" in headers, include_he)
+
+        # 2) 无 Location 时依次读取 JSON redirect/continue/url/next/location 并补全相对路径。
+        session = Session([
+            SimpleNamespace(status_code=200, headers={}, json=lambda: {"redirect_url": "/authorize/continue?from=json"}),
+            SimpleNamespace(status_code=403, headers={}, json=lambda: {}, raise_for_status=lambda: (_ for _ in ()).throw(RuntimeError("HTTP 403"))),
+        ])
+        self.assertEqual(
+            openai_auth.select_workspace_continue_url(session, "ws-456"),
+            "https://auth.openai.com/authorize/continue?from=json",
+        )
+        with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+            openai_auth.select_workspace_continue_url(session, "ws-456")
 
 
 if __name__ == "__main__":

@@ -172,6 +172,111 @@ class AccountExportTwofaTests(unittest.TestCase):
             )
         self.assertEqual(session.get.call_count, 31)
 
+    def test_existing_user_initiated_callback_manual_hops_clear_fetch_user_and_stream_chatgpt(self):
+        from types import SimpleNamespace
+        from core.openai.transport.session import BrowserSession
+
+        session = BrowserSession.__new__(BrowserSession)
+        session.browser_profile = {}
+        auth_url = "https://auth.openai.com/authorize/continue?state=existing"
+        cb_url = "https://chatgpt.com/api/auth/callback/openai?code=c1"
+        session.get = Mock(side_effect=[
+            SimpleNamespace(status_code=302, headers={"Location": cb_url}),
+            SimpleNamespace(status_code=302, headers={"Location": "/"}),
+            SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+        ])
+
+        landing = account_export.follow_oauth_callback(
+            session, auth_url, referer="https://auth.openai.com/email-verification", user_initiated=True,
+        )
+
+        self.assertEqual(landing, "https://chatgpt.com/")
+        calls = session.get.call_args_list
+        self.assertEqual([call.args[0] for call in calls], [auth_url, cb_url, "https://chatgpt.com/"])
+        self.assertEqual([call.kwargs["allow_redirects"] for call in calls], [False, False, False])
+        self.assertEqual([call.kwargs["headers"].get("sec-fetch-user") for call in calls], ["?1", None, None])
+        self.assertEqual([call.kwargs["headers"]["sec-fetch-site"] for call in calls],
+                         ["same-origin", "cross-site", "cross-site"])
+        self.assertNotIn("stream", calls[0].kwargs)
+        self.assertTrue(calls[1].kwargs.get("stream"))
+        self.assertTrue(calls[2].kwargs.get("stream"))
+
+    def test_callback_stream_excludes_workspace_consent_and_signin_paths(self):
+        from types import SimpleNamespace
+        from core.openai.transport.session import BrowserSession
+
+        for path in ("/workspace", "/consent", "/sign-in-with-chatgpt/codex/consent"):
+            with self.subTest(path=path):
+                session = BrowserSession.__new__(BrowserSession)
+                session.browser_profile = {}
+                url = f"https://chatgpt.com{path}"
+                session.get = Mock(return_value=SimpleNamespace(status_code=302, headers={}))
+                account_export.follow_oauth_callback(session, url, user_initiated=False)
+                self.assertNotIn("stream", session.get.call_args.kwargs)
+
+    def test_callback_workspace_200_selects_workspace_and_completes_redirect(self):
+        from types import SimpleNamespace
+        from core.openai.transport.session import BrowserSession
+
+        session = BrowserSession.__new__(BrowserSession)
+        session.browser_profile = {}
+        session.device_id = "dev-1"
+        session.oai_session_id = "sess-1"
+        session.datadog_origin = "rum"
+        session.datadog_trace_id = "1"
+        session.datadog_parent_id = "2"
+        session.document_navigation_id = "doc-1"
+        session.session = SimpleNamespace(cookies={})
+        session.get = Mock(side_effect=[
+            SimpleNamespace(status_code=302, headers={"Location": "/workspace"}),
+            SimpleNamespace(
+                status_code=200,
+                headers={},
+                url="https://auth.openai.com/workspace",
+                text='<script>{"workspaceId":"ws-from-html"}</script>',
+            ),
+            SimpleNamespace(status_code=302, headers={"Location": "/"}),
+            SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+        ])
+        session.post = Mock(return_value=SimpleNamespace(
+            status_code=200,
+            headers={},
+            json=lambda: {"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=ws"},
+        ))
+
+        landing = account_export.follow_oauth_callback(
+            session, "https://auth.openai.com/authorize/continue?state=s",
+            referer="https://auth.openai.com/email-verification", user_initiated=True,
+        )
+
+        self.assertEqual(landing, "https://chatgpt.com/")
+        self.assertEqual([c.args[0] for c in session.get.call_args_list], [
+            "https://auth.openai.com/authorize/continue?state=s",
+            "https://auth.openai.com/workspace",
+            "https://chatgpt.com/api/auth/callback/openai?code=ws",
+            "https://chatgpt.com/",
+        ])
+        self.assertNotIn("stream", session.get.call_args_list[1].kwargs)
+        self.assertTrue(session.get.call_args_list[2].kwargs.get("stream"))
+        self.assertTrue(session.get.call_args_list[3].kwargs.get("stream"))
+        self.assertEqual([c.kwargs["headers"].get("sec-fetch-user") for c in session.get.call_args_list],
+                         ["?1", None, None, None])
+        self.assertEqual([c.kwargs["headers"]["sec-fetch-site"] for c in session.get.call_args_list],
+                         ["same-origin", "same-origin", "cross-site", "cross-site"])
+        session.post.assert_called_once()
+        self.assertEqual(session.post.call_args.args[0], "https://auth.openai.com/api/accounts/workspace/select")
+        self.assertEqual(json.loads(session.post.call_args.kwargs["data"]), {"workspace_id": "ws-from-html"})
+
+        # /workspace 200 页无任何可用 workspace_id 时必须显式失败。
+        bad_session = BrowserSession.__new__(BrowserSession)
+        bad_session.browser_profile = {}
+        bad_session.session = SimpleNamespace(cookies={})
+        bad_session.get = Mock(return_value=SimpleNamespace(
+            status_code=200, headers={}, url="https://auth.openai.com/workspace", text="<html>empty</html>",
+        ))
+        with self.assertRaisesRegex(RuntimeError, "workspace_id"):
+            account_export.follow_oauth_callback(bad_session, "https://auth.openai.com/workspace", user_initiated=True)
+
     def test_fetch_session_missing_access_token_logs_sanitized_response_shape(self):
         session = Mock()
         session.get_nextauth_headers.return_value = {}
@@ -388,6 +493,47 @@ class AccountExportTwofaTests(unittest.TestCase):
         with patch.object(account_export, "fetch_session") as fetch:
             with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
                 account_export._exchange_new_token(session, "https://chatgpt.com/callback")
+        fetch.assert_not_called()
+
+    def test_exchange_new_token_rebuilds_cross_site_headers_and_aborts_on_hop_403(self):
+        from types import SimpleNamespace
+        from core.openai.transport.session import BrowserSession
+
+        def _make_session(responses):
+            sess = BrowserSession.__new__(BrowserSession)
+            sess.browser_profile = {}
+            sess.get = Mock(side_effect=responses)
+            return sess
+
+        ok_session = _make_session([
+            SimpleNamespace(status_code=302, headers={"Location": "https://chatgpt.com/api/auth/callback/openai?code=r1"}),
+            SimpleNamespace(status_code=302, headers={"Location": "/"}),
+            SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+        ])
+        with patch.object(account_export, "fetch_session", return_value={"accessToken": "fresh-2fa-at"}) as fetch:
+            token = account_export._exchange_new_token(
+                ok_session, "https://auth.openai.com/authorize/continue?state=reauth",
+            )
+        self.assertEqual(token, "fresh-2fa-at")
+        fetch.assert_called_once_with(ok_session)
+        calls = ok_session.get.call_args_list
+        self.assertEqual([c.kwargs["allow_redirects"] for c in calls], [False, False, False])
+        self.assertEqual([c.kwargs["headers"].get("sec-fetch-user") for c in calls], ["?1", None, None])
+        self.assertEqual([c.kwargs["headers"]["sec-fetch-site"] for c in calls],
+                         ["same-origin", "cross-site", "cross-site"])
+        self.assertNotIn("stream", calls[0].kwargs)
+        self.assertTrue(calls[1].kwargs.get("stream"))
+        self.assertTrue(calls[2].kwargs.get("stream"))
+
+        fail_session = _make_session([
+            SimpleNamespace(status_code=302, headers={"Location": "https://chatgpt.com/api/auth/callback/openai?code=r2"}),
+            _Response(403),
+        ])
+        with patch.object(account_export, "fetch_session") as fetch:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+                account_export._exchange_new_token(
+                    fail_session, "https://auth.openai.com/authorize/continue?state=reauth",
+                )
         fetch.assert_not_called()
 
     def test_authorize_403_reuses_cf_cookie_and_retries(self):

@@ -92,7 +92,45 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
                     self.assertNotIn("traceparent", headers)
                 self.assertEqual([call.kwargs["headers"]["sec-fetch-site"] for call in session.get.call_args_list],
                                  ["same-origin", "cross-site", "cross-site", "same-origin"])
-                self.assertFalse(_HIGH_ENTROPY.intersection(session.get_nextauth_headers()))
+                for idx, call in enumerate(session.get.call_args_list[:3]):
+                    self.assertFalse(call.kwargs["allow_redirects"])
+                    self.assertEqual(call.kwargs.get("stream"), True if idx in (1, 2) else None)
+                session_headers = CaseInsensitiveDict(session.get.call_args_list[3].kwargs["headers"])
+                self.assertNotIn("content-type", session_headers)
+                nextauth_defaults = session.get_nextauth_headers()
+                self.assertEqual(nextauth_defaults["content-type"], "application/json")
+                self.assertFalse(_HIGH_ENTROPY.intersection(nextauth_defaults))
+
+    def test_user_initiated_callback_and_workspace_select_headers(self):
+        session = _session()
+        session.session = SimpleNamespace(cookies={})
+        session.get.side_effect = [
+            SimpleNamespace(status_code=302, headers={"location": "https://auth.openai.com/workspace"}),
+            SimpleNamespace(status_code=200, headers={}, url="https://auth.openai.com/workspace",
+                            text='{"workspace_id":"ws-consumer"}'),
+            SimpleNamespace(status_code=302, headers={"location": "/"}),
+            SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+        ]
+        session.post.return_value = SimpleNamespace(
+            status_code=200, headers={},
+            json=lambda: {"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=ok"},
+        )
+
+        account_export.follow_oauth_callback(
+            session, "https://auth.openai.com/authorize/continue?state=s",
+            referer="https://auth.openai.com/email-verification", user_initiated=True,
+        )
+
+        calls = session.get.call_args_list
+        self.assertEqual([c.kwargs["allow_redirects"] for c in calls], [False, False, False, False])
+        self.assertEqual([c.kwargs["headers"].get("sec-fetch-user") for c in calls], ["?1", None, None, None])
+        self.assertEqual([c.kwargs["headers"]["sec-fetch-site"] for c in calls],
+                         ["same-origin", "same-origin", "cross-site", "cross-site"])
+        self.assertEqual([c.kwargs.get("stream") for c in calls], [None, None, True, True])
+        post_headers = CaseInsensitiveDict(session.post.call_args.kwargs["headers"])
+        self.assertEqual(post_headers["origin"], "https://auth.openai.com")
+        self.assertEqual(post_headers["referer"], "https://auth.openai.com/workspace")
+        self.assertEqual(post_headers["sec-fetch-site"], "same-origin")
 
     def test_reauth_preserves_standard_csrf_signin_and_token_source(self):
         session = _session()
