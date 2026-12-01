@@ -906,6 +906,58 @@ def create_app(auth_code: str | None = None) -> Flask:
             return jsonify({"ok": False, "error": "账号不存在"}), 404
         return jsonify({"ok": True, "updated": True, "id": acc_id, "note": note})
 
+    @app.post("/api/accounts/<int:acc_id>/password")
+    def api_account_password(acc_id: int):
+        """手动添加或覆盖单个完整账号的本地 ChatGPT 登录密码。"""
+        raw_json = request.get_json(silent=True)
+        data = {} if raw_json is None else raw_json
+        if not isinstance(data, dict):
+            return _no_store_json({"ok": False, "error": "请求体必须是 JSON 对象"}, 400)
+        raw_password = data.get("password")
+        if not isinstance(raw_password, str):
+            return _no_store_json({"ok": False, "error": "密码不能为空"}, 400)
+        password = raw_password.strip()
+        if not password:
+            return _no_store_json({"ok": False, "error": "密码不能为空"}, 400)
+        try:
+            updated = db.update_account_password(acc_id=acc_id, password=password)
+        except ValueError as exc:
+            return _no_store_json({"ok": False, "error": str(exc)}, 400)
+        if not updated:
+            return _no_store_json({"ok": False, "error": "账号不存在"}, 404)
+        return _no_store_json({"ok": True, "updated": True, "id": acc_id})
+
+    @app.post("/api/accounts/<int:acc_id>/totp-secret")
+    def api_account_totp_secret_manual(acc_id: int):
+        """手动添加或覆盖单个完整账号的本地 2FA/TOTP 密钥。"""
+        raw_json = request.get_json(silent=True)
+        data = {} if raw_json is None else raw_json
+        if not isinstance(data, dict):
+            return _no_store_json({"ok": False, "error": "请求体必须是 JSON 对象"}, 400)
+        raw_secret = data.get("totp_secret")
+        if not isinstance(raw_secret, str):
+            return _no_store_json({"ok": False, "error": "2FA 密钥不能为空"}, 400)
+        try:
+            from core.openai.account import twofa_service
+            if twofa_service.is_running(acc_id):
+                return _no_store_json({"ok": False, "error": "该账号正在设置 2FA，请等待完成后重试"}, 409)
+        except Exception:
+            pass
+        try:
+            result = db.set_account_totp_secret_manual(acc_id=acc_id, totp_secret=raw_secret)
+        except ValueError as exc:
+            return _no_store_json({"ok": False, "error": str(exc)}, 400)
+        if not result.get("ok"):
+            if result.get("reason") == "busy":
+                return _no_store_json({"ok": False, "error": "该账号正在设置 2FA，请等待完成后重试"}, 409)
+            return _no_store_json({"ok": False, "error": "账号不存在"}, 404)
+        return _no_store_json({
+            "ok": True,
+            "updated": bool(result.get("updated")),
+            "unchanged": bool(result.get("unchanged")),
+            "id": acc_id,
+        })
+
     @app.post("/api/accounts/note-bulk")
     def api_accounts_note_bulk():
         """批量更新已注册账号备注。Body {account_ids: [...], note: "..."}，空字符串表示清空。"""

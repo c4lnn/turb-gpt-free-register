@@ -9,6 +9,8 @@
     - 用于注册的邮箱.json     Outlook 账号池完整状态
     - 注册成功的邮箱.json     注册成功账号完整状态
 """
+import base64
+import binascii
 import hashlib
 import logging
 import json
@@ -20,6 +22,9 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import pyotp
 
 from config import email as _email_cfg
 from core.infra.sqlite_store import SQLiteRuntimeStore
@@ -2595,6 +2600,106 @@ def update_account_note(acc_id: int, note: str) -> bool:
         row["updated_at"] = now
         _save_accounts(rows)
         return True
+
+
+def update_account_password(acc_id: int, password: str) -> bool:
+    """更新单个完整账号的本地 ChatGPT 登录密码（extra_json.registration_password）。"""
+    if not isinstance(password, str):
+        raise ValueError("密码不能为空")
+    normalized = password.strip()
+    if not normalized:
+        raise ValueError("密码不能为空")
+    with _LOCK:
+        rows = _load_accounts()
+        row = next((r for r in rows if int(r.get("id") or 0) == int(acc_id)), None)
+        if row is None or not is_complete_account(row):
+            return False
+        extra = _parse_extra_json(row.get("extra_json"))
+        extra["registration_password"] = normalized
+        row["extra_json"] = json.dumps(extra, ensure_ascii=False)
+        row.pop("registration_password", None)
+        row["updated_at"] = _now()
+        _save_accounts(rows)
+        return True
+
+
+def normalize_totp_secret(value: object) -> str:
+    """解析并校验手动输入的 2FA TOTP 密钥（支持裸 Base32 与 otpauth://totp/...）。"""
+    if not isinstance(value, str):
+        raise ValueError("2FA 密钥不能为空")
+    text = value.strip()
+    if not text:
+        raise ValueError("2FA 密钥不能为空")
+
+    candidate = text
+    if text.lower().startswith("otpauth://"):
+        parsed = urlparse(text)
+        if parsed.scheme.lower() != "otpauth" or parsed.netloc.lower() != "totp":
+            raise ValueError("otpauth 链接格式无效，仅支持 otpauth://totp/...")
+        secrets = parse_qs(parsed.query, keep_blank_values=False).get("secret") or []
+        candidate = str(secrets[0] if secrets else "").strip()
+        if not candidate:
+            raise ValueError("otpauth 链接缺少有效的 secret 参数")
+
+    normalized = "".join(candidate.split()).upper().rstrip("=")
+    if not normalized:
+        raise ValueError("2FA 密钥不能为空")
+
+    padded = normalized + "=" * (-len(normalized) % 8)
+    try:
+        decoded = base64.b32decode(padded, casefold=False)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("2FA 密钥不是有效的 Base32 格式") from exc
+
+    if len(decoded) < 10 or len(normalized) < 16:
+        raise ValueError("2FA 密钥长度不足，至少需要 16 位有效 Base32 字符")
+
+    try:
+        pyotp.TOTP(normalized).now()
+    except Exception as exc:
+        raise ValueError("2FA 密钥无法生成有效的 TOTP 验证码") from exc
+
+    return normalized
+
+
+def set_account_totp_secret_manual(acc_id: int, totp_secret: str) -> dict:
+    """手动设置或覆盖单个完整账号的本地 2FA/TOTP 密钥。"""
+    normalized = normalize_totp_secret(totp_secret)
+    with _LOCK:
+        rows = _load_accounts()
+        row = next((r for r in rows if int(r.get("id") or 0) == int(acc_id)), None)
+        if row is None or not is_complete_account(row):
+            return {"ok": False, "reason": "not_found"}
+
+        current_status = row.get("totp_setup_status")
+        if current_status in {"queued", "running"}:
+            try:
+                stamp_key = "totp_setup_queued_at" if current_status == "queued" else "totp_setup_started_at"
+                stale_after = _PLAN_CHECK_QUEUE_STALE_SECONDS if current_status == "queued" else _PLAN_CHECK_STALE_SECONDS
+                started_at = datetime.fromisoformat(str(row.get(stamp_key) or ""))
+                if (datetime.now() - started_at).total_seconds() < stale_after:
+                    return {"ok": False, "reason": "busy"}
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "busy"}
+
+        existing_norm = "".join(str(row.get("totp_secret") or "").split()).upper().rstrip("=")
+        if existing_norm == normalized:
+            return {"ok": True, "updated": False, "unchanged": True}
+
+        now = _now()
+        row["totp_secret"] = normalized
+        row["totp_setup_status"] = "success"
+        row["totp_setup_ok"] = True
+        row["totp_setup_error"] = None
+        row["totp_setup_message"] = "手动设置 2FA 密钥"
+        row["totp_setup_completed_at"] = now
+        extra = _parse_extra_json(row.get("extra_json"))
+        extra.pop("pending_tfa_secret", None)
+        extra["twofa"] = {"status": "enabled", "source": "manual"}
+        row["extra_json"] = json.dumps(extra, ensure_ascii=False)
+        row["updated_at"] = now
+        _save_accounts(rows)
+        return {"ok": True, "updated": True, "unchanged": False}
 
 
 def update_account_liveness(acc_id: int, result: dict | None = None) -> bool:

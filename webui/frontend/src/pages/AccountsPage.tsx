@@ -10,7 +10,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Field, FieldLabel } from '@/components/ui/field'
+import { Field, FieldError, FieldLabel } from '@/components/ui/field'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { toast } from '@/components/ui/toast'
@@ -33,6 +33,7 @@ type ListResult = { items: Account[]; total: number; revision?: string }
 type Item = { id?: number; email?: string; reason?: string; error?: string; value?: string; fallback?: boolean }
 type Result = {
   ok?: boolean; message?: string; error?: string; value?: string; fallback?: boolean; fallback_reason?: string; skip_reason?: string
+  unchanged?: boolean
   values?: Item[]; fallback_count?: number; skipped?: Item[]; started?: Item[]; updated?: Item[]; deleted?: Item[]
   started_count?: number; updated_count?: number; deleted_count?: number; stopped_count?: number; busy_count?: number; failed_count?: number
   download_url?: string; filename?: string; added_count?: number; error_count?: number
@@ -55,7 +56,31 @@ const PASSWORD_MASK = '●'.repeat(PASSWORD_DISPLAY_LENGTH)
 
 function post(body: unknown = {}) { return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } }
 function errorText(error: unknown) { return error instanceof Error ? error.message : '请求失败' }
-function notify(title: string, type: 'success' | 'error' = 'success') { toast.add({ title, type }) }
+function notify(title: string, type: 'success' | 'info' | 'error' = 'success') { toast.add({ title, type }) }
+function validateTotpInput(raw: string): { normalized?: string; error?: string } {
+  const text = raw.trim()
+  if (!text) return { error: '2FA 密钥不能为空' }
+  let candidate = text
+  if (text.toLowerCase().startsWith('otpauth://')) {
+    try {
+      const parsed = new URL(text)
+      if (parsed.protocol.toLowerCase() !== 'otpauth:' || parsed.hostname.toLowerCase() !== 'totp') {
+        return { error: 'otpauth 链接格式无效，仅支持 otpauth://totp/...' }
+      }
+      candidate = (parsed.searchParams.get('secret') || '').trim()
+      if (!candidate) return { error: 'otpauth 链接缺少有效的 secret 参数' }
+    } catch {
+      return { error: 'otpauth 链接格式无效或缺少 secret 参数' }
+    }
+  }
+  const normalized = candidate.replace(/\s+/g, '').toUpperCase().replace(/=+$/, '')
+  if (!normalized) return { error: '2FA 密钥不能为空' }
+  if (!/^[A-Z2-7]+$/.test(normalized) || [1, 3, 6].includes(normalized.length % 8)) {
+    return { error: '2FA 密钥不是有效的 Base32 格式' }
+  }
+  if (normalized.length < 16) return { error: '2FA 密钥长度不足，至少需要 16 位有效 Base32 字符' }
+  return { normalized }
+}
 function download(url: string, filename: string) {
   const anchor = document.createElement('a')
   anchor.href = url; anchor.download = filename; anchor.rel = 'noopener'
@@ -116,6 +141,16 @@ export default function AccountsPage() {
   const [command, setCommand] = useState<Command | null>(null)
   const [noteTarget, setNoteTarget] = useState<{ ids: number[]; single: boolean; email?: string } | null>(null)
   const [note, setNote] = useState('')
+  const [passwordTarget, setPasswordTarget] = useState<{ id: number; email: string; hasPassword: boolean; currentPassword?: string } | null>(null)
+  const [passwordInput, setPasswordInput] = useState('')
+  const [passwordError, setPasswordError] = useState('')
+  const [passwordConfirm, setPasswordConfirm] = useState<{ id: number; email: string; password: string } | null>(null)
+  const passwordInputId = useId()
+  const [totpTarget, setTotpTarget] = useState<{ id: number; email: string; hasTotp: boolean } | null>(null)
+  const [totpInput, setTotpInput] = useState('')
+  const [totpError, setTotpError] = useState('')
+  const [totpConfirm, setTotpConfirm] = useState<{ id: number; email: string; totpSecret: string } | null>(null)
+  const totpInputId = useId()
   const [logTarget, setLogTarget] = useState<LogTarget | null>(null)
   const [log, setLog] = useState('')
   const [logRunning, setLogRunning] = useState(false)
@@ -293,6 +328,93 @@ export default function AccountsPage() {
     } catch (err) { notify(errorText(err), 'error') } finally { setBusy(false) }
   }
   function editNote(ids: number[], account?: Account) { setNote(account?.note || ''); setNoteTarget({ ids, single: Boolean(account), email: account?.email }) }
+  function openPasswordDialog(account: Account) {
+    setPasswordInput('')
+    setPasswordError('')
+    setPasswordConfirm(null)
+    setPasswordTarget({ id: account.id, email: account.email, hasPassword: Boolean(account.password), currentPassword: account.password })
+  }
+  function closePasswordDialog() {
+    setPasswordConfirm(null)
+    setPasswordTarget(null)
+    setPasswordInput('')
+    setPasswordError('')
+  }
+  async function saveAccountPassword(id: number, password: string) {
+    setBusy(true)
+    try {
+      const result = await api<Result>(`/api/accounts/${id}/password`, post({ password }))
+      if (result.ok === false) throw new Error(result.error || '保存密码失败')
+      notify('密码已保存')
+      closePasswordDialog()
+      await loadAccounts()
+    } catch (err) {
+      setPasswordConfirm(null)
+      notify(errorText(err), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function submitPasswordForm() {
+    if (!passwordTarget || busy) return
+    const trimmed = passwordInput.trim()
+    if (!trimmed) {
+      setPasswordError('密码不能为空')
+      return
+    }
+    if (passwordTarget.hasPassword && trimmed === passwordTarget.currentPassword) {
+      notify('密码未变化', 'info')
+      closePasswordDialog()
+      return
+    }
+    if (passwordTarget.hasPassword) {
+      setPasswordError('')
+      setPasswordConfirm({ id: passwordTarget.id, email: passwordTarget.email, password: trimmed })
+      return
+    }
+    await saveAccountPassword(passwordTarget.id, trimmed)
+  }
+  function openTotpDialog(account: Account) {
+    setTotpInput('')
+    setTotpError('')
+    setTotpConfirm(null)
+    setTotpTarget({ id: account.id, email: account.email, hasTotp: Boolean(account.totp_enabled) })
+  }
+  function closeTotpDialog() {
+    setTotpConfirm(null)
+    setTotpTarget(null)
+    setTotpInput('')
+    setTotpError('')
+  }
+  async function saveAccountTotpSecret(id: number, totpSecret: string) {
+    setBusy(true)
+    try {
+      const result = await api<Result>(`/api/accounts/${id}/totp-secret`, post({ totp_secret: totpSecret }))
+      if (result.ok === false) throw new Error(result.error || '保存 2FA 密钥失败')
+      notify(result.unchanged ? '2FA 密钥未变化' : '2FA 密钥已保存', result.unchanged ? 'info' : 'success')
+      closeTotpDialog()
+      await loadAccounts()
+    } catch (err) {
+      setTotpConfirm(null)
+      notify(errorText(err), 'error')
+    } finally {
+      setBusy(false)
+    }
+  }
+  async function submitTotpForm() {
+    if (!totpTarget || busy) return
+    const validated = validateTotpInput(totpInput)
+    if (!validated.normalized) {
+      setTotpError(validated.error || '2FA 密钥格式无效')
+      return
+    }
+    if (totpTarget.hasTotp) {
+      setTotpError('')
+      setTotpConfirm({ id: totpTarget.id, email: totpTarget.email, totpSecret: validated.normalized })
+      return
+    }
+    await saveAccountTotpSecret(totpTarget.id, validated.normalized)
+  }
   const none = selected.length === 0 || busy
   const selectedRows = [...selectedAccounts.current.values()].filter((account) => selected.includes(account.id))
   const canLive = selectedRows.some((account) => account.live_check_capabilities?.can_start === true)
@@ -352,18 +474,24 @@ export default function AccountsPage() {
           <TableCell><Checkbox aria-label={`选择 ${a.email}`} checked={selected.includes(a.id)} onCheckedChange={(checked) => toggle(a, checked === true)} /></TableCell><TableCell className="font-mono text-xs">{a.id}</TableCell>
           <TableCell className="w-[22rem] max-w-[22rem]"><div className="w-full max-w-[22rem] flex flex-col items-start gap-1"><Button variant="link" size="sm" className="h-7 w-full justify-start px-0" title={a.email} onClick={() => void copyPlain(a.email)}><span className="truncate">{a.email}</span></Button><span className="w-full truncate text-xs text-muted-foreground">{sources[a.email_source || 'unknown'] || a.email_source || '未知'}</span></div></TableCell>
           <TableCell>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-2">
               {a.password ? <>
                 <div className="grid shrink-0 items-center">
                   <Button type="button" size="sm" variant="link" className="col-start-1 row-start-1 h-7 min-w-[14ch] justify-start px-0 font-mono text-xs transition-none data-[hidden=true]:invisible" data-hidden={!visiblePasswords.has(a.id)} aria-hidden={!visiblePasswords.has(a.id)} tabIndex={visiblePasswords.has(a.id) ? 0 : -1} aria-label="复制密码" onClick={() => void copyPlain(a.password!, '已复制密码')}>{a.password}</Button>
                   {!visiblePasswords.has(a.id) && <span className="col-start-1 row-start-1 w-[14ch] whitespace-nowrap font-mono text-xs text-foreground">{PASSWORD_MASK}</span>}
                 </div>
                 <Button type="button" size="icon-lg" variant="ghost" className="min-h-11 min-w-11" aria-label={visiblePasswords.has(a.id) ? '隐藏密码' : '显示密码'} onClick={() => setVisiblePasswords((current) => { const next = new Set(current); if (next.has(a.id)) next.delete(a.id); else next.add(a.id); return next })}>{visiblePasswords.has(a.id) ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />}</Button>
-              </> : <span className="text-xs text-muted-foreground">未设置</span>}
+              </> : <>
+                <span className="text-xs text-muted-foreground">未设置</span>
+                <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => openPasswordDialog(a)}>添加密码</Button>
+              </>}
             </div>
           </TableCell>
           <TableCell><div className="flex flex-col items-start gap-1" title={[a.totp_setup_message, a.totp_setup_error, a.twofa_stage, a.twofa_error_code].filter(Boolean).join('\n')}>
-            {a.totp_enabled ? <Button size="sm" variant="outline" disabled={busy} onClick={() => void getTotp(a)}>生成验证码</Button> : setupBusy ? <StatusBadge status={a.totp_setup_status} label={a.totp_setup_status === 'queued' ? '排队中' : '开启中'} /> : a.twofa_status === 'already_enabled' ? <span className="text-xs" title="远端已启用 TOTP，但本地未保存 Secret">远端已存在</span> : <Button size="sm" variant="outline" disabled={busy || !a.has_access_token} onClick={() => confirm({ title: `为 ${a.email} 开启 2FA？`, description: '成功后 TOTP 密钥会写回账号信息。', url: `/api/accounts/${a.id}/totp-setup`, body: {}, log: { kind: 'totp', email: a.email } })}>{a.has_access_token ? '开启 2FA' : '无 Token'}</Button>}
+            {a.totp_enabled ? <Button size="sm" variant="outline" disabled={busy} onClick={() => void getTotp(a)}>生成验证码</Button> : setupBusy ? <StatusBadge status={a.totp_setup_status} label={a.totp_setup_status === 'queued' ? '排队中' : '开启中'} /> : <>
+              {a.twofa_status === 'already_enabled' ? <span className="text-xs" title="远端已启用 TOTP，但本地未保存 Secret">远端已存在</span> : <Button size="sm" variant="outline" disabled={busy || !a.has_access_token} onClick={() => confirm({ title: `为 ${a.email} 开启 2FA？`, description: '成功后 TOTP 密钥会写回账号信息。', url: `/api/accounts/${a.id}/totp-setup`, body: {}, log: { kind: 'totp', email: a.email } })}>{a.has_access_token ? '开启 2FA' : '无 Token'}</Button>}
+              <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => openTotpDialog(a)}>手动添加</Button>
+            </>}
             {!a.totp_enabled && ['failed', 'failed_transient', 'failed_permanent'].includes(a.twofa_status || a.totp_setup_status || '') && <StatusBadge status="failed" label="设置失败" />}
           </div></TableCell>
           <TableCell className="w-28"><div className="flex flex-col items-start gap-1"><Button size="sm" variant="outline" disabled={busy || !a.has_access_token} onClick={() => void copySecret(a, 'access_token')}>{a.has_access_token ? '复制 AT' : '无 AT'}</Button><span title={[a.live_check_error, a.live_checked_at, a.live_check_fingerprint_text].filter(Boolean).join('\n')}><StatusBadge status={a.live_check_status} label={liveLabels[a.live_check_status || 'unknown']} /></span>{(a.token_expired || a.needs_live_check) && <span className="text-xs text-muted-foreground" title={a.token_expires_at}>需查活刷新</span>}</div></TableCell>
@@ -371,7 +499,7 @@ export default function AccountsPage() {
           <TableCell><PlanCell account={a} onDetails={() => setPromo(a)} /></TableCell>
           <TableCell><div className="flex max-w-48 flex-col gap-1"><span className="truncate text-xs" title={a.note}>{a.note || '—'}</span><span className="text-xs text-muted-foreground">{a.created_at || '—'}</span></div></TableCell>
           <TableCell><DropdownMenu><DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label={`${a.email} 的操作`} />}><MoreHorizontal /></DropdownMenuTrigger><DropdownMenuContent align="end"><DropdownMenuGroup>
-            <DropdownMenuItem disabled={busy} onClick={() => void copySecret(a, format)}>复制整行（当前格式）</DropdownMenuItem><DropdownMenuItem disabled={busy} onClick={() => void copySecret(a, 'login_credentials')}>复制邮箱 / 密码 / 2FA</DropdownMenuItem><DropdownMenuItem disabled={busy} onClick={() => editNote([a.id], a)}>设置备注</DropdownMenuItem>
+            <DropdownMenuItem disabled={busy} onClick={() => void copySecret(a, format)}>复制整行（当前格式）</DropdownMenuItem><DropdownMenuItem disabled={busy} onClick={() => void copySecret(a, 'login_credentials')}>复制邮箱 / 密码 / 2FA</DropdownMenuItem><DropdownMenuItem disabled={busy} onClick={() => openPasswordDialog(a)}>{a.password ? '修改密码' : '添加密码'}</DropdownMenuItem><DropdownMenuItem disabled={busy || setupBusy} onClick={() => openTotpDialog(a)}>{a.totp_enabled ? '修改 2FA 密钥' : '添加 2FA 密钥'}</DropdownMenuItem><DropdownMenuItem disabled={busy} onClick={() => editNote([a.id], a)}>设置备注</DropdownMenuItem>
           </DropdownMenuGroup><DropdownMenuSeparator /><DropdownMenuGroup>
             <DropdownMenuItem disabled={busy || a.live_check_capabilities?.can_start !== true} onClick={() => confirm({ title: `查活 ${a.email}？`, description: '将重新登录邮箱 OTP 并刷新最新 AT。', url: '/api/accounts/check-live-bulk', body: { account_ids: [a.id], workers }, log: { kind: 'live', email: a.email } })}>查活刷新 AT</DropdownMenuItem><DropdownMenuItem onClick={() => setLogTarget({ kind: 'live', email: a.email })}>查活日志</DropdownMenuItem>
             <DropdownMenuItem disabled={busy || a.plan_capabilities?.can_start !== true} onClick={() => void run('/api/accounts/check-plan', { account_id: a.id })}>{a.plan_capabilities?.is_checking ? '套餐查询中…' : '查询套餐'}</DropdownMenuItem>
@@ -387,6 +515,10 @@ export default function AccountsPage() {
     </CardContent></Card>
     <Dialog open={Boolean(command)} onOpenChange={(open) => { if (!open) setCommand(null) }}><DialogContent><DialogHeader><DialogTitle>{command?.title || '确认操作'}</DialogTitle><DialogDescription>{command?.description}</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" onClick={() => setCommand(null)}>取消</Button><Button variant="destructive" disabled={busy} onClick={() => { if (command) { const action = command; setCommand(null); void run(action.url, action.body, action) } }}>确认执行</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(noteTarget)} onOpenChange={(open) => { if (!open) setNoteTarget(null) }}><DialogContent><DialogHeader><DialogTitle>{noteTarget?.single ? '设置账号备注' : `统一备注（${noteTarget?.ids.length || 0} 个账号）`}</DialogTitle><DialogDescription>{noteTarget?.email || '所选账号使用相同备注'}；留空清空备注，最多 2000 字符。</DialogDescription></DialogHeader><Input aria-label="账号备注" value={note} maxLength={2000} onChange={(e) => setNote(e.currentTarget.value)} /><DialogFooter><Button variant="outline" onClick={() => setNoteTarget(null)}>取消</Button><Button disabled={busy} onClick={() => { if (noteTarget) { const target = noteTarget; void run(target.single ? `/api/accounts/${target.ids[0]}/note` : '/api/accounts/note-bulk', target.single ? { note } : { account_ids: target.ids, note }).then((saved) => { if (saved) setNoteTarget(null) }) } }}>保存备注</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog open={Boolean(passwordTarget) && !passwordConfirm} onOpenChange={(open) => { if (!open) closePasswordDialog() }}><DialogContent><form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); void submitPasswordForm() }}><DialogHeader><DialogTitle>{passwordTarget?.hasPassword ? '修改本地登录密码' : '添加本地登录密码'}</DialogTitle><DialogDescription><span className="block break-words font-medium text-foreground [overflow-wrap:anywhere]">{passwordTarget?.email}</span><span className="block">仅更新本地记录，不修改远端 OpenAI 密码。</span></DialogDescription></DialogHeader><Field data-invalid={Boolean(passwordError)}><FieldLabel htmlFor={passwordInputId}>ChatGPT 登录密码</FieldLabel><Input id={passwordInputId} type="text" autoComplete="off" placeholder="输入 ChatGPT 登录密码" value={passwordInput} aria-invalid={Boolean(passwordError)} onChange={(e) => { setPasswordInput(e.currentTarget.value); if (passwordError) setPasswordError('') }} /><FieldError>{passwordError}</FieldError></Field><DialogFooter><Button type="button" variant="outline" onClick={closePasswordDialog}>取消</Button><Button type="submit" disabled={busy}>保存密码</Button></DialogFooter></form></DialogContent></Dialog>
+    <Dialog open={Boolean(passwordConfirm)} onOpenChange={(open) => { if (!open) closePasswordDialog() }}><DialogContent><DialogHeader><DialogTitle>覆盖本地密码？</DialogTitle><DialogDescription>将为 <span className="break-words font-medium text-foreground [overflow-wrap:anywhere]">{passwordConfirm?.email}</span> 覆盖本地已保存的 ChatGPT 登录密码。仅更新本地记录，不会修改远端 OpenAI 密码。</DialogDescription></DialogHeader><DialogFooter><Button type="button" variant="outline" onClick={closePasswordDialog}>取消</Button><Button type="button" variant="destructive" disabled={busy} onClick={() => { if (passwordConfirm) void saveAccountPassword(passwordConfirm.id, passwordConfirm.password) }}>确认覆盖</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog open={Boolean(totpTarget) && !totpConfirm} onOpenChange={(open) => { if (!open) closeTotpDialog() }}><DialogContent><form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); void submitTotpForm() }}><DialogHeader><DialogTitle>{totpTarget?.hasTotp ? '修改本地 2FA 密钥' : '添加本地 2FA 密钥'}</DialogTitle><DialogDescription><span className="block break-words font-medium text-foreground [overflow-wrap:anywhere]">{totpTarget?.email}</span><span className="block">仅更新本地记录，不会向 OpenAI 发起远端绑定或校验请求。</span></DialogDescription></DialogHeader><Field data-invalid={Boolean(totpError)}><FieldLabel htmlFor={totpInputId}>2FA 密钥（TOTP Secret）</FieldLabel><Input id={totpInputId} type="text" autoComplete="off" placeholder="输入 Base32 密钥或 otpauth://totp/... 链接" value={totpInput} aria-invalid={Boolean(totpError)} onChange={(e) => { setTotpInput(e.currentTarget.value); if (totpError) setTotpError('') }} /><FieldError>{totpError}</FieldError></Field><DialogFooter><Button type="button" variant="outline" onClick={closeTotpDialog}>取消</Button><Button type="submit" disabled={busy}>保存 2FA 密钥</Button></DialogFooter></form></DialogContent></Dialog>
+    <Dialog open={Boolean(totpConfirm)} onOpenChange={(open) => { if (!open) closeTotpDialog() }}><DialogContent><DialogHeader><DialogTitle>覆盖本地 2FA 密钥？</DialogTitle><DialogDescription>将为 <span className="break-words font-medium text-foreground [overflow-wrap:anywhere]">{totpConfirm?.email}</span> 覆盖本地已保存的 2FA 密钥。仅更新本地记录，不会向 OpenAI 发起远端绑定或校验请求。</DialogDescription></DialogHeader><DialogFooter><Button type="button" variant="outline" onClick={closeTotpDialog}>取消</Button><Button type="button" variant="destructive" disabled={busy} onClick={() => { if (totpConfirm) void saveAccountTotpSecret(totpConfirm.id, totpConfirm.totpSecret) }}>确认覆盖</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(logTarget)} onOpenChange={(open) => { if (!open) setLogTarget(null) }}><DialogContent className="max-w-[calc(100vw-2rem)] sm:max-w-4xl"><DialogHeader><DialogTitle>{logTarget?.kind === 'codex' ? 'Codex 补跑日志' : logTarget?.kind === 'live' ? '查活日志' : '2FA 设置日志'}</DialogTitle><DialogDescription className="break-all">{logTarget?.email} · {logRunning ? '运行中，自动刷新' : '已结束 / 暂无运行任务'}</DialogDescription></DialogHeader><pre ref={logContent} className="max-h-[65vh] min-w-0 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 font-mono text-xs">{log}</pre><DialogFooter><Button variant="outline" onClick={() => { if (logTarget) setLogTarget({ ...logTarget }) }}>刷新日志</Button><Button variant="outline" onClick={() => void copyPlain(log)}>复制日志</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(totp)} onOpenChange={(open) => { if (!open) setTotp(null) }}><DialogContent><DialogHeader><DialogTitle>当前 TOTP 验证码</DialogTitle><DialogDescription className="break-all">{totp?.email} · {totp && totp.expires > now ? `剩余 ${Math.ceil((totp.expires - now) / 1000)} 秒` : '验证码已过期，请重新生成'}</DialogDescription></DialogHeader><p className="font-mono text-3xl tracking-widest" aria-live="polite">{totp && totp.expires > now ? totp.code : '------'}</p><DialogFooter><Button variant="outline" disabled={busy} onClick={() => { if (totp) void getTotp({ id: totp.id, email: totp.email }) }}>重新生成</Button><Button disabled={!totp || totp.expires <= now} onClick={() => void copyPlain(totp?.code || '')}>复制验证码</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(promo)} onOpenChange={(open) => { if (!open) setPromo(null) }}><DialogContent className="max-w-[calc(100vw-2rem)] sm:max-w-2xl"><DialogHeader><DialogTitle>套餐优惠详情</DialogTitle><DialogDescription className="break-all">{promo?.email} · eligible_promo_campaigns</DialogDescription></DialogHeader><pre className="max-h-[65vh] overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{JSON.stringify(promo?.eligible_promo_campaigns || {}, null, 2)}</pre></DialogContent></Dialog>
