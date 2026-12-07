@@ -11,6 +11,8 @@ from requests.cookies import MockRequest, MockResponse, RequestsCookieJar, creat
 from requests.structures import CaseInsensitiveDict
 from requests.utils import get_encoding_from_headers
 
+from core.infra.http_diagnostics import safe_url
+
 logger = logging.getLogger(__name__)
 
 
@@ -180,8 +182,8 @@ class WreqSession:
         timeout = kwargs.pop("timeout", self.timeout)
         if timeout is not None:
             options["timeout"] = timedelta(seconds=float(timeout))
-        options["redirect"] = (self._wreq.redirect.Policy.limited(30)
-                               if kwargs.pop("allow_redirects", True)
+        allow_redirects = kwargs.pop("allow_redirects", True)
+        options["redirect"] = (self._wreq.redirect.Policy.limited(30) if allow_redirects
                                else self._wreq.redirect.Policy.none())
         stream = bool(kwargs.pop("stream", False))
         proxies = kwargs.pop("proxies", self.proxies) or {}
@@ -190,14 +192,25 @@ class WreqSession:
             options["proxy"] = self._build_proxy(proxy)
         if kwargs:
             raise TypeError(f"wreq 暂不支持请求参数: {', '.join(sorted(kwargs))}")
+        # 自动重定向可能在首跳已发送后才遇到连接建立失败。
+        request_not_sent = not allow_redirects
         try:
             for attempt in range(self.retry_max_attempts + 1):
                 try:
-                    with self._client.request(getattr(self._wreq.Method, method.upper()), url, **options) as raw:
+                    raw_response = self._client.request(getattr(self._wreq.Method, method.upper()), url, **options)
+                    request_not_sent = False
+                    with raw_response as raw:
+                        response = Response()
                         for hop in raw.history:
                             self.cookies.remember_response(hop.previous, hop.headers)
+                            redirect = Response()
+                            redirect.status_code = hop.status
+                            redirect.url = str(hop.previous)
+                            redirect.headers = CaseInsensitiveDict(
+                                (bytes(k).decode("ascii"), bytes(v).decode("latin-1"))
+                                for k, v in hop.headers)
+                            response.history.append(redirect)
                         self.cookies.remember_response(raw.url, raw.headers)
-                        response = Response()
                         response.status_code = raw.status.as_int()
                         response.reason = responses.get(response.status_code, "")
                         response.url = str(raw.url)
@@ -213,26 +226,30 @@ class WreqSession:
                         response.cookies = self.cookies.jar
                         return response
                 except Exception as exc:
-                    # 只吞链路瞬断且还有重试余量的失败；其余原样抛给外层映射或穿透。
-                    # 瞬断时 with 块没有走完，上面的 Cookie 记录一行都没执行。
+                    if request_not_sent:
+                        request_not_sent = isinstance(exc, (
+                            self._wreq.ConnectionError, self._wreq.TlsError, self._wreq.ProxyConnectionError,
+                        ))
                     if not (_is_transient_failure(exc) and attempt < self.retry_max_attempts):
                         raise
                     logger.warning(
-                        "[传输] 链路瞬断重试 (第 %s/%s 次) %s: %s",
-                        attempt + 1, self.retry_max_attempts, type(exc).__name__, str(exc)[:120],
+                        "[传输] 链路瞬断重试 (第 %s/%s 次) %s url=%s",
+                        attempt + 1, self.retry_max_attempts, type(exc).__name__, safe_url(url),
                     )
                     time.sleep(self.retry_base_delay * (attempt + 1))
         except self._wreq.TimeoutError as exc:
             raise exceptions.Timeout(str(exc)) from exc
-        except self._wreq.ProxyConnectionError as exc:
-            raise exceptions.ProxyError(str(exc)) from exc
-        except self._wreq.TlsError as exc:
-            raise exceptions.SSLError(str(exc)) from exc
-        except (self._wreq.ConnectionError, self._wreq.ConnectionResetError) as exc:
-            raise exceptions.ConnectionError(str(exc)) from exc
-        except self._wreq.RequestError as exc:
-            raise exceptions.ConnectionError(str(exc)) from exc
-        except (self._wreq.DecodingError, self._wreq.BodyError) as exc:
+        except (self._wreq.ProxyConnectionError, self._wreq.TlsError, self._wreq.ConnectionError) as exc:
+            if isinstance(exc, self._wreq.ProxyConnectionError):
+                error = exceptions.ProxyError(str(exc))
+            elif isinstance(exc, self._wreq.TlsError):
+                error = exceptions.SSLError(str(exc))
+            else:
+                error = exceptions.ConnectionError(str(exc))
+            error.request_not_sent = request_not_sent
+            raise error from exc
+        except (self._wreq.ConnectionResetError, self._wreq.RequestError,
+                self._wreq.DecodingError, self._wreq.BodyError) as exc:
             raise exceptions.ConnectionError(str(exc)) from exc
 
     def get(self, url, **kwargs):

@@ -6,19 +6,19 @@
 
 ## 总览
 
-一次任务从外到内经过四层，每层只处理自己认得的那类失败，其余原样上抛：
+一次任务从外到内经过四层。单轮内部的步骤也可按自己的规则处理失败：
 
 ```
 任务层      _run_one_job                 停止 / 失败落库 / 邮箱处理
   |
 单轮        _run_registration_round      走完一轮注册；失败时分类、处理邮箱
   |
-整轮重试    run_registration             换出口重来（仅限 user/register 之前的网络类失败）
+整轮重试    run_registration             确认尚未发送设密请求时，符合条件的网络失败可重跑
   |
 传输层      WreqSession.request          链路瞬断同会话重试
 ```
 
-另有一步「正式 CSRF 的 403 重试」在步骤函数 `get_csrf_token` 内部，位于整轮重试之内、传输层之上。
+正式 CSRF、OAuth 回调与 session 读取的步骤级规则见下文。
 
 ## 失败类别
 
@@ -26,7 +26,7 @@
 
 | 类别 | 含义 | 邮箱去向 | 是否可整轮重试 |
 |---|---|---|---|
-| `network` | 出口或链路问题，换出口重来有意义 | 回池（`available`），计入回池次数 | 是，另需满足下文的阶段条件 |
+| `network` | 出口或链路问题 | 回池（`available`），计入回池次数 | 是，另需满足下文的阶段条件 |
 | `account` | 该邮箱对应的账号不可用 | 标 `failed` | 否 |
 | `unknown` | 其余全部 | 标 `failed` | 否 |
 
@@ -45,9 +45,10 @@
 几点说明：
 
 - `requests.SSLError` 是 `ConnectionError` 的子类，归 `network`。
-- `cf-mitigated` 只读响应头，不看状态码、不解析响应体。非 Cloudflare 的 403、含 `already exists` 的 409、429、5xx 都归 `unknown`。
+- 通用 HTTP 异常分类优先检查 `cf-mitigated` 响应头。无挑战标记的 403、409（含 `already exists`）、429 和 5xx 归 `unknown`。注册入口兜底探测的响应按下文规则处理。
 - Sentinel SDK 的环境类失败（缺 Node、缺 runner 文件、子进程启动失败等）归 `unknown`：本地缺文件时换出口和换邮箱都不会改变结果。
 - 地域校验的五种失败里只有 `proxy` 归 `network`，见下文「地域校验」；预检 trace 的 `requests.ConnectionError` / `Timeout` / `ProxyError` 会先被 `classify_geo_exception()` 按类型转成 `RegistrationGeoError(proxy)`，再归 `network`。
+- 首次注册或人工重试的注册任务提交线程池失败时，任务记录为 `failed`，失败类别为 `unknown`。
 
 默认落 `unknown` 而不是 `network`。`unknown` 的邮箱处理与引入分类之前完全一致（标 `failed`），分类器漏掉或判错任何一种异常，行为都退回到引入之前。
 
@@ -61,7 +62,9 @@
 
 这层重试的等待用 `time.sleep`，不可被用户的停止请求打断，最多多等 3 秒。
 
-重试耗尽后抛出的异常类型与首次就失败时相同，上层无法区分。它统一是 `network` 类。
+传输层重试耗尽时映射最后一次错误并保留原始异常链。注册分类取决于上层收到的异常类型。
+
+重试、Cookie 变化、熔断及注册异常日志中的 URL 仅显示主机和路径。Cookie 诊断只显示键名，异常链按异常类型和 HTTP 元数据输出。原始响应和异常链仍供程序分类。
 
 ### 正式 CSRF：403
 
@@ -73,26 +76,40 @@
 
 ### authorize：不重试
 
-`follow_authorize()`（`core/openai/auth/openai_auth.py:347-393`）只导航一次，任何错误（403、网络错误）原样抛出，不在同会话内重试。是否换出口重来由整轮重试按阶段条件决定：authorize 发生在 `user/register` 之前，403 且带 `cf-mitigated: challenge` 时归 `network`，会重试；不带该头的 403 归 `unknown`，不重试。
+[`follow_authorize()`](../core/openai/auth/openai_auth.py#L479) 只导航一次，向调用方原样抛出 HTTP 错误或传输异常。注册的 authorize 发生在 `user/register` 之前，带 `cf-mitigated: challenge` 的 403 归 `network`，其余 403 归 `unknown`。查活主重认证与 2FA 慢路径使用独立的握手和 authorize 重试规则。
 
-### 整轮重试：换出口重来
+### authorize/continue 兜底探测
 
-`run_registration()`（`core/openai/register/registration_flow.py:257-317`）在单轮失败后决定是否换出口重来，默认最多 3 轮（`OPENAI_REGISTRATION_ROUND_MAX_ATTEMPTS`），轮间等待 5 秒 × 轮号（`OPENAI_REGISTRATION_ROUND_RETRY_DELAY`）。
+注册入口无法从落点判定账号类型时，调用 `POST /api/accounts/authorize/continue` 探测。错误阶段为 `classification_probe`。`ConnectionError`、`Timeout` 和 `ProxyError` 归为 `network`，有剩余预算时进入整轮重试。[探测失败处理](../core/openai/register/registration_flow.py#L254)
 
-每轮新建会话、设备 ID、Cookie 和熔断状态，出口从代理池重新抽取。是否重试由单轮返回的 `retryable_round` 决定，判定式在 `registration_flow.py:707-712`，四个条件同时成立才重试：
+HTTP 403 响应带 `cf-mitigated: challenge` 时，任务错误码为 `classification_probe_challenge`，任务错误和日志记录脱敏的挑战诊断。普通 HTTP 403、502 等探测错误使用 `classification_probe_failed`。这些 HTTP 失败均以 `unknown` 在当前轮结束。任务仍占用未建档的池中邮箱时，该条目标记为 `failed`，回池次数保持原值。
+
+### 注册收尾
+
+应用层只启动一次 OAuth 回调导航。回调失败即结束本次收尾。单跳请求遵循传输层重试规则。普通回调错误以保留原始异常链的 `RuntimeError` 上抛，注册分类为 `unknown`。停止信号、重定向超限和参数错误直接传播。
+
+回调成功后在同一会话读取 `GET /api/auth/session`。最多尝试 5 次，每次重试前清除本地熔断，等待 1、2、4、8 秒。首次取得 `accessToken` 即结束读取，耗尽预算时报告 session 读取失败。[注册收尾源码](../core/openai/register/registration_flow.py#L76-L138)
+
+### 整轮重试
+
+`run_registration()` 在单轮失败后决定是否重跑。默认最多 3 轮（`OPENAI_REGISTRATION_ROUND_MAX_ATTEMPTS`），轮间等待 5 秒 × 轮号（`OPENAI_REGISTRATION_ROUND_RETRY_DELAY`）。[整轮重试源码](../core/openai/register/registration_flow.py#L429)
+
+每轮用同一邮箱新建会话，重新取得设备 ID，并建立独立的 Cookie 和熔断状态。默认每轮从当前代理池随机抽取，可能连续抽到同一个代理。调用方指定固定代理或显式直连时沿用指定路由，空池按直连处理。`retryable_round` 仅在以下四项同时满足时为真。[判定源码](../core/openai/register/registration_flow.py#L903)
 
 1. 失败类别是 `network`；
 2. 账号类型尚不知晓或确定是新号（`account_kind` 为 `unknown`、`new_password`、`new_passwordless` 之一）；
 3. 密码尚未提交（`password_state` 为 `not_attempted`）；
-4. 密码尚未落库（`credential_persistence` 为 `not_attempted`）。
+4. 本轮尚未进入已确认密码的落库阶段（`credential_persistence` 为 `not_attempted`）。
 
-四条合起来是一句话：**`user/register` 请求还没有发出**。请求一旦发出，结果未知，重试可能用同一邮箱重复提交，所以任何失败都不重试。`password_state` 与 `credential_persistence` 两条互为备份。
+设密调用因连接建立失败抛错时，只有传输层确认该调用的所有尝试均未发送请求，才会把密码状态恢复为 `not_attempted`。任一次超时或中断导致发出情况无法确认时，即使最后一次抛出连接建立错误，也保留 `submission_unknown` 并结束任务。明确拒绝或确认成功后的失败按既有类别结束任务。
 
-轮间等待可被停止请求打断。被停止时不开始下一轮，把上一轮的结果交给任务层。
+首次提交设密前已按邮箱保存候选密码。同邮箱的后续轮次和任务复用它。只有服务端确认设密或验密成功后，才将该值保存为正式凭据。
 
-### 三层的嵌套关系
+轮间等待保留该邮箱的占用状态，也可被停止请求打断。收到停止请求后按停止规则处理邮箱，回池次数保持原值。
 
-传输层在最内，整轮重试在最外。正式 CSRF 一次 `session.get()` 在传输层最多发 3 个请求，`get_csrf_token()` 最多调 3 次 `session.get()`，整轮重试最多 3 轮：
+### 正式 CSRF 的三层重试如何叠加
+
+按默认配置，正式 CSRF 每次 `session.get()` 调用最多执行 3 次传输尝试，`get_csrf_token()` 每轮最多调用 3 次 `session.get()`，整轮预算最多 3 轮：
 
 ```
 整轮重试              轮 1                  轮 2                  轮 3
@@ -103,15 +120,15 @@ WreqSession   |x3    x3    x3    |  |x3    x3    x3    |  |x3    x3    x3    |
               +------------------+  +------------------+  +------------------+
 ```
 
-每一格 `x3` 是传输层对一次 `session.get()` 的最多请求数。全部耗尽时是 3 轮 × 3 次 × 3 个 = 27 个请求。
+每一格 `x3` 表示一次 `session.get()` 调用的传输尝试上限。默认总预算为 3 轮 × 3 次调用 × 3 次传输尝试 = 27 次传输尝试。连接建立失败的尝试可能未发送 HTTP 请求。
 
-这是上界，要同时满足三个条件才会达到：每一次都是 403；每一次 403 都带 `cf-mitigated: challenge`（否则归 `unknown`，不整轮重试）；传输层每次都先瞬断两次再拿到 403。
+每轮前两次 `session.get()` 返回 403 才会耗尽该轮步骤级预算。前两轮最后抛出的错误须归类为 `network`，才会进入下一轮。若最后抛出的是 403，只有该轮最后的 403 需要带 `cf-mitigated: challenge`。每次 `session.get()` 均耗尽传输预算时才达到上述上限。
 
 三层对熔断的处理不同：
 
 - 传输层重试不经过熔断检查。它重试的是连接建立阶段的失败，没有 HTTP 响应，不触发熔断。
 - 正式 CSRF 的 403 重试要先清熔断（`chatgpt_auth.py:123`）。熔断在响应被观察时设置，第三次 403 之后不清的话，同会话的下一个请求会被本地拦截。
-- 整轮重试不需要清熔断。每轮在单轮内部新建 `BrowserSession`（`registration_flow.py:353`），熔断状态是会话的属性，上一轮的不会带进下一轮。
+- 整轮重试会在单轮内部新建 `BrowserSession`，熔断状态随旧会话结束。[会话创建源码](../core/openai/register/registration_flow.py#L525)
 
 ## 地域校验
 
@@ -133,9 +150,9 @@ WreqSession   |x3    x3    x3    |  |x3    x3    x3    |  |x3    x3    x3    |
 
 ### 领取
 
-`run_registration` 收到空的 `email` 时才领取（`registration_flow.py:276-284`），否则直接使用传入的邮箱。领取后的池行是 `registering`，`registration_job_id` 指向当前任务。邮箱只在整轮重试之外领取一次，重试期间池行保持 `registering`，不会被其它任务领走。
+`run_registration()` 收到空的 `email` 时才领取，否则直接使用传入的邮箱。领取后的池行是 `registering`，`registration_job_id` 指向当前任务。邮箱只在整轮重试之外领取一次，重试期间池行保持 `registering`。[领取源码](../core/openai/register/registration_flow.py#L448-L458)
 
-单轮开始时先校验池行（`_prepare_persisted_email_registration()`，`registration_flow.py:122-139`，在 `:351` 调用，早于新建会话）：池行状态不是 `registering` 或 `used` 就抛错，这一轮不发出任何请求。
+单轮开始时调用 `_prepare_persisted_email_registration()` 校验池行。已入池的邮箱状态须为 `registering` 或 `used`，否则在创建会话前结束本轮。[校验源码](../core/openai/register/registration_flow.py#L141-L158)
 
 ### 失败时
 
@@ -147,30 +164,27 @@ WreqSession   |x3    x3    x3    |  |x3    x3    x3    |  |x3    x3    x3    |
 | `network`，回池次数达到上限（`EMAIL_NETWORK_RELEASE_MAX_COUNT`，默认 3） | `failed` | 加 1 |
 | `account` 或 `unknown` | `failed` | 不变 |
 | 单轮内部失败但本单轮不是最后一轮 | 不动，保持 `registering` | 不变 |
+| 用户主动停止且任务仍占用未建档邮箱 | `available` | 不变 |
 
 回池次数达到上限后不再自动回池，理由是同一个邮箱连续多次因网络失败，继续重试只是在消耗出口。
 
-有几类失败不走上面的表，而是直接停用邮箱（`disabled`），`_should_disable_failed_registration_email()`（`registration_service.py:129-139`）按错误消息识别：最终 session 有 200 但拿不到 `accessToken` 且带警告横幅、邮箱提交后落到登录密码页。
+`/api/auth/session` 在同一会话内重试后仍未取得 `accessToken` 时，包括 HTTP 200 响应带 `WARNING_BANNER` 的情形，任务按 `unknown` 失败结算。符合条件的未建档邮箱置为 `failed`，回池次数保持原值。认证端点返回明确的 `account_banned`、`account_deactivated` 或 `account_deleted` 时，按 `account` 失败结算。
 
 ### 用户停止
 
-停止路径不分类，邮箱一律标 `failed`，回池次数不变。三条停止路径结果相同：
+用户主动停止时，任务只释放仍由它占用且状态为 `registering` 的未建档邮箱。设密未提交、已提交但结果未知、已确认设密成功三种情形均回到 `available`，计数保持原值。已保存的中间凭据供再次领取后使用。已领取邮箱的排队任务被取消时也释放占用。已有完整账号、占用已解除或已转给其他任务时，保留池行和账号。
 
-- 单轮内部的检查点抛出停止请求；
-- 轮间等待时被停止（此时邮箱未被单轮处理，仍是 `registering`）；
-- 停止位已置期间撞上网络类异常。
-
-任务层在处理邮箱之前先检查停止位（`registration_service.py:367`），所以第三种情形不会把邮箱回池。
+停止与失败由任务层在同一临界区裁决。终态提交前已收到停止请求时，按停止规则结算。终态提交后收到停止请求时，保留已提交的结果。
 
 ### 已有账号登录
 
-账号类型是 `existing`（邮箱对应的账号已存在，走登录流程）时，登录失败或被停止都不改池行，邮箱保持 `registering`。这是一个已知缺口，见文末。
+正常落到 `/log-in/password` 时进入 `existing` 登录分支。已有账号登录失败时，任务保留邮箱池状态和回池次数。主动停止仍按任务归属和本地建档状态判断是否回池。
 
 ### 人工重试
 
-`retry_job()`（`registration_service.py:572`）对失败任务创建子任务。原任务的失败类别决定子任务用哪个邮箱：
+[`retry_job()`](../core/openai/register/registration_service.py#L476) 为失败的任务创建子任务。原任务的失败类别决定子任务使用哪个邮箱。
 
-- 原任务是 `network` 类：优先复用原邮箱。`claim_specific_email()`（`db.py:444-492`）把该池行重新领取并归属子任务；回池次数清零。原邮箱已被停用、删除、被其它活动任务占用，或已有完整账号时，认领失败，子任务改领新邮箱。
+- 原任务是 `network` 类时，[`claim_specific_email()`](../core/infra/db.py#L467) 优先把原邮箱领取给子任务。原条目为 `available` 时直接领取，保留回池次数。原条目为 `failed` 且符合恢复条件时，先恢复并清零，再领取。原邮箱已被停用、删除、被其他活动任务占用，或已有完整账号时，子任务改领新邮箱。
 - 其它类别，或原任务没有失败类别（例如服务重启收口出来的任务）：子任务领新邮箱。
 
 认领发生在子任务提交到线程池之前，所以子任务排队期间别的任务领不走这个邮箱。
@@ -185,7 +199,7 @@ WreqSession   |x3    x3    x3    |  |x3    x3    x3    |  |x3    x3    x3    |
 | 账号与登录态已保存，2FA 未完成 | `partial_success` | 已消耗，不回池 |
 | 未取得登录态或账号未保存 | `failed` | 按失败类别处理（见上表） |
 
-判定在 `_run_registration_round()`（`registration_flow.py:677-694`）：`account_saved` 为真且 `twofa_satisfied` 为假时记部分成功，任务 `error_message` 写「注册账号已保存，配置要求的 2FA 未完成」，`failure_category` 保持空。2FA 设置抛异常时先把 `registration.twofa_status` 写为 `failed`，再保存已有的登录态。
+`_run_registration_round()` 在 `account_saved` 为真且 `twofa_satisfied` 为假时记部分成功，任务 `error_message` 写「注册账号已保存，配置要求的 2FA 未完成」，`failure_category` 保持空。2FA 设置抛异常时先把 `registration.twofa_status` 写为 `failed`，再保存已有的登录态。[部分成功判定](../core/openai/register/registration_flow.py#L873-L890)
 
 部分成功任务的邮箱已在账号保存时消耗，任务层不再调用回池逻辑。人工重试走账号分支：Codex 未完成则补跑 Codex；Codex 已完成则提示 2FA 需人工处理，当前没有自动补跑 2FA 的入口。
 
@@ -222,7 +236,7 @@ WebUI 启动时先调 `recover_interrupted_registration_jobs()`（`db.py:895-922
 | 请求发出后被重置 | 重试 | 不重试，请求可能已被处理 |
 | Sentinel 环境类失败 | 消息含 `sentinel quickjs` 关键词，归网络类，邮箱回池 | 归 `unknown`，邮箱标 `failed` |
 | 出口校验 | `check_proxy()`（`auth_flow.py:2027`）同样请求 cdn-cgi/trace 并比对出口，但校验不过时继续注册（`:3813-3814`），失败信息靠关键词归网络类 | 校验不过直接终止本轮；只有代理类失败归 `network` |
-| 换出口 | 见下 | 见下 |
+| 整轮代理选择 | 见下 | 每轮从当前代理池随机抽取，允许连续抽到相同代理 |
 | HTTP 状态码熔断 | 没有 | 有，403 冷却 900 秒、429 冷却 300 秒，或按 `Retry-After` |
 
 三点展开：
@@ -231,7 +245,7 @@ WebUI 启动时先调 `recover_interrupted_registration_jobs()`（`db.py:895-922
 
 **出口校验的失败类型不与 OSS 对应。** OSS 把「浏览器出口环境校验失败」「任务出口 ip」这类消息归网络类，但它并不因此重试——校验不过时流程照常往下走。本地在预检处终止，并按 `category` 区分：代理问题归 `network`（可整轮重试），其余归 `unknown`。两边「出口校验失败」对应的不是同一组情形。
 
-**换出口不探测。** 本地整轮重试换出口时直接从代理池取下一个候选，不预先验证新出口是否可用（`reset_preflight_transport()`，`core/openai/transport/session.py:934`，仅在 warmup 失败之间调用）。新出口是否可用由下一轮的预检和认证步骤实际请求来发现。
+**整轮重试独立选择代理。** 本地的 `BrowserSession` 在每轮构造时按配置选择路由，下一轮的预检使用该会话。单轮内预热失败时的 `reset_preflight_transport()` 属于预热重试，和整轮的路由抽取分别执行。
 
 ## 已知缺口
 

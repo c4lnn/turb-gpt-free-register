@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
 import time
 
 
@@ -19,8 +20,15 @@ class StopRequested(RuntimeError):
 
 _STOP_EVENTS: dict[int, threading.Event] = {}
 _ACTIVE_JOBS: set[int] = set()
-_STOP_LOCK = threading.Lock()
+_STOP_LOCK = threading.RLock()
 _CTX = threading.local()
+
+@contextmanager
+def registration_job_transition():
+    """串行化注册任务的启动、停止和终态提交。"""
+    with _STOP_LOCK:
+        yield
+
 
 
 def activate_job(job_id: int) -> None:

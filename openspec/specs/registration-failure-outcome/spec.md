@@ -20,6 +20,28 @@
 - **THEN** 失败类别为 `network`，不是 `unknown`
 - **AND** 该失败在账号创建之前发生，可以触发整轮重试
 
+#### Scenario: 注册入口兜底探测的传输异常归为网络类
+
+- **WHEN** 提交设密请求前，注册入口的 `POST /api/accounts/authorize/continue` 兜底探测因 `requests.ConnectionError`、`requests.Timeout` 或 `requests.ProxyError` 失败
+- **THEN** 失败类别为 `network`，错误阶段为 `classification_probe`
+- **AND** 有剩余整轮预算时，系统保持邮箱占用并用新会话重试
+
+#### Scenario: 注册入口兜底探测收到挑战 403 时结束任务
+
+- **WHEN** 设密请求提交前，注册入口的 `POST /api/accounts/authorize/continue` 兜底探测返回 HTTP 403，且响应带 `cf-mitigated: challenge`
+- **THEN** 系统以 `unknown` 结束当前任务，即使仍有整轮重试预算。错误阶段为 `classification_probe`，错误码为 `classification_probe_challenge`，任务错误和日志记录脱敏的挑战诊断
+- **AND** 本轮请求止于兜底探测。任务仍占用未建档的池中邮箱时，该条目标记为 `failed`，回池次数保持原值
+
+#### Scenario: 注册入口兜底探测返回普通 HTTP 403 时结束任务
+
+- **WHEN** 注册入口的 `POST /api/accounts/authorize/continue` 兜底探测返回不带 `cf-mitigated: challenge` 的 HTTP 403
+- **THEN** 失败类别为 `unknown`，错误阶段为 `classification_probe`，错误码为 `classification_probe_failed`，任务在当前轮结束
+
+#### Scenario: 注册入口兜底探测返回普通 HTTP 502 时结束任务
+
+- **WHEN** 注册入口的 `POST /api/accounts/authorize/continue` 兜底探测返回普通 HTTP 502 响应
+- **THEN** 失败类别为 `unknown`，错误阶段为 `classification_probe`，错误码为 `classification_probe_failed`，任务在当前轮结束
+
 #### Scenario: 预检出口观测的 HTTP 非 200 仍归为未知类
 
 - **WHEN** 预检的出口观测请求返回非 200 状态码（407 除外），或其响应无法解析
@@ -52,12 +74,12 @@
 
 #### Scenario: 409 和 5xx 归为未知类
 
-- **WHEN** 注册因 `requests.HTTPError` 失败，状态码为 409（含 `already exists`）或 5xx
+- **WHEN** 注册因 `requests.HTTPError` 失败，状态码为 409（含 `already exists`）或 5xx，且响应头未标识 Cloudflare 挑战
 - **THEN** 失败类别为 `unknown`
 
-#### Scenario: CF 挑战的 403 归为网络类
+#### Scenario: 带 CF 挑战标记的通用 HTTP 错误归为网络类
 
-- **WHEN** 注册因 `requests.HTTPError` 失败，状态码为 403，且响应头 `cf-mitigated` 的值为 `challenge`
+- **WHEN** 兜底探测之外的注册请求因 `requests.HTTPError` 失败，且响应头 `cf-mitigated` 的值为 `challenge`，与状态码无关
 - **THEN** 失败类别为 `network`
 
 #### Scenario: 非 CF 的 403 归为未知类
@@ -79,6 +101,11 @@
 
 - **WHEN** 注册因 `_RegistrationFailure` 或 `PasswordRejectedError` 失败
 - **THEN** 失败类别为 `unknown`
+
+#### Scenario: 注册任务提交线程池失败归为未知类
+
+- **WHEN** 首次注册或人工重试的注册任务提交线程池失败
+- **THEN** 任务状态为 `failed`，失败类别为 `unknown`
 
 #### Scenario: 失败类别写入任务记录
 
@@ -106,16 +133,15 @@
 - **WHEN** 池中邮箱的注册任务以 `account` 类别失败
 - **THEN** 该邮箱池条目状态为 `failed`，与改动前一致
 
-#### Scenario: 命中停用判定的失败优先于失败类别
+#### Scenario: 注册收尾缺少 accessToken 时按未知类结算
 
-- **WHEN** 注册因 `/api/auth/session` 等待 accessToken 超时而失败
-- **THEN** 邮箱池条目状态为 `disabled`，与改动前一致
-- **AND** 该失败不参与失败类别对邮箱状态的判定
+- **WHEN** 注册收尾的 `/api/auth/session` 重试耗尽仍未取得 `accessToken`，包括 HTTP 200 响应带 `WARNING_BANNER` 的情形，且任务仍占用未建档的池中邮箱
+- **THEN** 任务以 `unknown` 失败结束，邮箱池条目标记为 `failed`，回池次数保持原值
 
 #### Scenario: 已有账号登录失败不动邮箱
 
-- **WHEN** 注册流程按已有账号登录分支执行后失败
-- **THEN** 系统不改变该邮箱池条目的状态，与改动前一致
+- **WHEN** 注册流程按已有账号登录分支执行后失败，包括服务端明确返回账号已封禁、停用或删除的情形
+- **THEN** 系统保留原邮箱池状态和回池次数
 
 #### Scenario: 临时邮箱不受失败类别影响
 
@@ -131,7 +157,7 @@
 
 邮箱池条目 SHALL 记录该邮箱因 `network` 类别失败回池的次数。每次因 `network` 类别失败处理邮箱时，系统 SHALL 先把该次数加一，再判断是否回池：次数达到上限（默认 3，SHALL 可配置）时，系统 SHALL 把条目标记为 `failed` 且不回池；未达上限时置为 `available`。上限配置为 0 时 SHALL 视为不设上限。
 
-人工把条目恢复为 `available`、重试任务复用该邮箱、显式重新导入、注册成功这四种情形，系统 SHALL 把该次数清零。
+条目被人工恢复为 `available`、通过人工重试从 `failed` 恢复、通过显式重新导入恢复或注册成功时，系统 SHALL 将回池次数清零。人工重试直接领取 `available` 条目时，回池次数 SHALL 保持原值。
 
 #### Scenario: 第一次和第二次网络类失败回池
 
@@ -187,60 +213,73 @@
 
 ### Requirement: 账号创建之前的网络类失败整轮重试
 
-注册在账号创建之前因 `network` 类别失败时，系统 SHALL 换出口、用同一邮箱重新执行完整注册流程。总轮数默认 3 轮，SHALL 可配置。每轮 SHALL 重建完整会话，MUST NOT 复用上一轮的设备 ID、Cookie 或熔断状态。
+当失败类别为 `network`、账号类型为未知或新号、设密请求尚未提交且本轮未进入已确认密码的持久化阶段时，系统 SHALL 在剩余预算内使用同一邮箱重跑完整注册流程。`POST /api/accounts/user/register` 因连接建立失败抛错时，只有传输层确认本次调用的所有尝试均未发送请求，系统才 SHALL 将密码状态记为 `not_attempted`，允许整轮重试。任一次可能已发送且设密结果未知时，系统 MUST 保留 `submission_unknown` 并结束任务。明确拒绝设密或已确认设密成功后发生失败时，系统 MUST 结束任务。已保存的候选密码 SHALL 保留供同邮箱后续使用。
 
-账号创建的边界是 `user/register` 请求成功返回。该请求成功之前发生的失败属于账号创建之前；之后发生的失败不属于。
+总轮数默认 3 轮且 SHALL 可配置。每轮 SHALL 重建会话，不复用上一轮的设备 ID、Cookie 或熔断状态。使用代理池时，每轮 SHALL 从当前候选中独立随机抽取，允许抽到相同代理。固定代理、显式直连与空池直连 SHALL 沿用原路由。
 
-#### Scenario: 首轮网络类失败后换出口重来
+#### Scenario: 首轮网络类失败后重抽代理
 
-- **WHEN** 第 1 轮在正式 CSRF 步骤因 `requests.ConnectionError` 失败
-- **THEN** 系统以同一邮箱开始第 2 轮，使用新会话
-- **AND** 第 2 轮的设备 ID 与第 1 轮不同
-- **AND** 代理池有多个候选时，第 2 轮使用的出口与第 1 轮不同
+- **WHEN** 第 1 轮在正式 CSRF 步骤因网络错误失败，尚有剩余轮次，且流程使用代理池
+- **THEN** 系统以同一邮箱创建第 2 轮的新会话，重新从池中随机抽取代理
+- **AND** 第 2 轮不复用第 1 轮的设备 ID、Cookie 或熔断状态，抽到相同代理时照常执行
+
+#### Scenario: 设密调用所有尝试均在连接建立阶段失败
+
+- **WHEN** 两类新号之一的设密调用耗尽同会话重试，并确认每次尝试均在发送请求前因连接建立失败，且仍有整轮预算
+- **THEN** 系统将该轮密码状态记为 `not_attempted`，用同一邮箱启动下一轮
+- **AND** 新一轮沿用候选密码，邮箱在轮次之间保持占用且回池次数不变
+
+#### Scenario: 最后一次连接建立失败无法否定前一次可能已提交
+
+- **WHEN** 设密调用中有一次超时且无法确认请求未发送，随后一次在连接建立阶段失败
+- **THEN** 系统以 `submission_unknown` 结束任务，按现有 `network` 规则结算邮箱
+- **AND** 系统保留候选密码供后续任务使用，不启动新一轮，不推进 OTP 或建档
+
+#### Scenario: 设密调用发生发送后中断或只能取得通用连接错误
+
+- **WHEN** 设密请求发送后发生连接中断，或设密调用抛出无法确认所有尝试均未发送请求的通用连接错误
+- **THEN** 系统保留 `submission_unknown`，不整轮重试，按现有失败分类处理邮箱
 
 #### Scenario: 三轮全部失败后放弃
 
-- **WHEN** 3 轮都在账号创建之前因网络类失败终止
+- **WHEN** 默认预算的 3 轮均因符合整轮重试条件的网络错误终止，包括设密调用始终因连接建立失败而未发送请求的情形
 - **THEN** 任务以失败结束，失败类别为 `network`
-- **AND** 邮箱池条目置为 `available`，除非已达到回池次数上限
+- **AND** 只在最终失败时处理一次邮箱池条目，达到回池次数上限时标记为 `failed`，否则置为 `available`
 
 #### Scenario: 第二轮成功
 
-- **WHEN** 第 1 轮网络类失败，第 2 轮注册成功
-- **THEN** 任务以成功结束
-- **AND** 任务记录不保留第 1 轮的失败类别
+- **WHEN** 第 1 轮因符合整轮重试条件的网络错误失败，第 2 轮注册成功
+- **THEN** 任务以成功结束，任务记录不保留第 1 轮的失败类别
 
 #### Scenario: 后一轮以非网络类失败终止
 
-- **WHEN** 第 1 轮网络类失败，第 2 轮因不带 `cf-mitigated: challenge` 头的 HTTP 403 失败
-- **THEN** 任务以失败结束，失败类别为 `unknown`
-- **AND** 邮箱池条目置为 `failed`
+- **WHEN** 第 1 轮因符合整轮重试条件的网络错误失败，第 2 轮因不带 `cf-mitigated: challenge` 头的 HTTP 403 失败
+- **THEN** 任务以失败结束，失败类别为 `unknown`，邮箱池条目标记为 `failed`
 
 #### Scenario: 账号已创建后的失败不重试
 
-- **WHEN** 第 1 轮在 `user/register` 请求已成功返回之后因网络类失败
-- **THEN** 系统不开始新的一轮，任务以失败结束，失败类别为 `network`
+- **WHEN** 设密已确认成功，随后因网络类错误失败
+- **THEN** 系统不开始新的一轮，任务以 `network` 失败结束
 - **AND** 邮箱池条目置为 `available`，除非已达到回池次数上限
 
 #### Scenario: 非网络类失败不重试
 
-- **WHEN** 第 1 轮因不带 `cf-mitigated: challenge` 头的 HTTP 403 失败（类别为 `unknown`）
+- **WHEN** 第 1 轮因不带 `cf-mitigated: challenge` 头的 HTTP 403 或明确拒绝设密而失败
 - **THEN** 系统不开始新的一轮，任务以失败结束
 
 #### Scenario: CF 挑战的 403 触发整轮重试
 
 - **WHEN** 第 1 轮在正式 CSRF 的同会话重试耗尽后，因带 `cf-mitigated: challenge` 头的 HTTP 403 失败
-- **THEN** 系统以同一邮箱开始第 2 轮
-- **AND** 第 2 轮使用新会话和新出口
+- **THEN** 系统以同一邮箱开始第 2 轮，按每轮代理选择规则创建新会话
 
 #### Scenario: 账号创建之前的 Sentinel 求解失败触发整轮重试
 
-- **WHEN** 第 1 轮在 `user/register` 请求发出之前，因 `SentinelRequestError` 或求解类 `SentinelSDKError` 失败
+- **WHEN** 第 1 轮在设密请求发送之前因 `SentinelRequestError` 或求解类 `SentinelSDKError` 失败
 - **THEN** 系统以同一邮箱开始第 2 轮
 
 #### Scenario: 账号创建之后的 Sentinel 求解失败不重试
 
-- **WHEN** 第 1 轮在 `user/register` 请求已成功返回之后，因 `SentinelRequestError` 或求解类 `SentinelSDKError` 失败
+- **WHEN** 设密确认成功之后因 `SentinelRequestError` 或求解类 `SentinelSDKError` 失败
 - **THEN** 系统不开始新的一轮，任务以失败结束，失败类别为 `network`
 - **AND** 邮箱池条目置为 `available`，除非已达到回池次数上限
 
@@ -251,42 +290,72 @@
 
 #### Scenario: 重试期间邮箱保持占用
 
-- **WHEN** 第 1 轮失败、第 2 轮尚未开始
-- **THEN** 邮箱池条目保持 `registering`、回池次数不变，不被其它任务领取
+- **WHEN** 第 1 轮失败且第 2 轮尚未开始
+- **THEN** 邮箱池条目保持 `registering`，回池次数不变，且不被其他任务领取
 
 #### Scenario: 单轮执行中用户停止
 
 - **WHEN** 某一轮执行过程中用户请求停止，该轮尚未因失败结束
-- **THEN** 系统不开始新的一轮，任务按现有方式标记为 `stopped`
-- **AND** 邮箱池条目置为 `failed`，回池次数不变
+- **THEN** 系统不开始新的一轮，任务标记为 `stopped`
+- **AND** 系统按主动停止结算规则处理邮箱
 
 #### Scenario: 轮次之间用户停止
 
-- **WHEN** 第 1 轮网络类失败后，系统在等待下一轮期间用户请求停止
-- **THEN** 系统不开始新的一轮，任务按现有方式标记为 `stopped`
-- **AND** 邮箱池条目置为 `failed`，回池次数不变。非最后一轮的失败不处理邮箱，所以停止时没有已完成的回池可撤销
+- **WHEN** 第 1 轮网络类失败后，系统在等待下一轮期间收到用户停止请求
+- **THEN** 系统不开始新的一轮，任务标记为 `stopped`
+- **AND** 系统按主动停止结算规则处理邮箱，此前未提交池结算的轮次不计入网络类失败次数
 
 #### Scenario: 非池模式下重试沿用原路由
 
-- **WHEN** 代理池只有一个候选或配置为固定代理
-- **THEN** 重试的新一轮仍执行，出口与上一轮相同
+- **WHEN** 代理池只有一个候选，或注册由调用方指定固定代理或直连，或当前代理池为空
+- **THEN** 在失败满足整轮重试条件时，系统照常开启新会话，并按配置使用唯一候选、固定代理或直连
 
 #### Scenario: 服务端已有账号的邮箱回池后再次注册
 
 - **WHEN** 邮箱因 `network` 类别失败回到 `available`，之后被任意任务领取并执行注册
 - **THEN** 注册流程按服务端返回的账号类型进入已有账号登录分支或新号分支
-- **AND** 本地不为该邮箱预先创建账号记录
+- **AND** 已保存的候选密码属于中间凭据，该邮箱仍须完成账号保存才能计入完整账号
+
+### Requirement: 主动停止只释放本任务占用且尚未建档的邮箱
+
+用户主动停止注册任务时，若邮箱池条目仍为 `registering`、属于该任务且本地无对应完整账号，系统 SHALL 将邮箱一次性回到 `available` 并保留 `network_release_count` 原值。已保存的中间凭据 MUST 保留。停止与失败竞争时，以任务提交终态前是否已接收停止为准。已提交的任务与邮箱结算 MUST NOT 被重复处理。
+
+#### Scenario: 三种设密状态下停止均回池
+
+- **WHEN** 用户在设密请求未提交、已提交但结果未知，或已确认设密成功但尚未建档时主动停止，且任务拥有该 `registering` 邮箱
+- **THEN** 任务结束为 `stopped`，邮箱回到 `available`，回池次数保持原值
+- **AND** 系统保留已保存的中间凭据，供再次领取后使用
+
+#### Scenario: 停止与最后一轮注册失败竞争
+
+- **WHEN** 用户停止已被接收，且任务尚未提交终态和邮箱结算，此时最后一轮注册失败
+- **THEN** 按主动停止规则处理邮箱，符合回池条件的条目置为 `available`，回池次数保持原值
+
+#### Scenario: 晚到停止不能改写已提交的结算
+
+- **WHEN** 用户请求停止时，失败终态和相应的邮箱处理已提交
+- **THEN** 保留已提交的任务状态、邮箱状态与计数
+
+#### Scenario: 取消已领取邮箱但尚未开始的任务
+
+- **WHEN** 用户取消一个尚未运行、已领取 `registering` 邮箱且本地尚无对应完整账号的任务
+- **THEN** 任务为 `cancelled`，邮箱回到 `available` 且计数不变
+
+#### Scenario: 已建档、已释放或已由其他任务领取的邮箱受保护
+
+- **WHEN** 停止结算时邮箱已有完整账号，或池条目不再是本任务占用的 `registering` 条目
+- **THEN** 保留现有账号、池状态和计数
 
 ### Requirement: 人工重试优先使用原邮箱
 
-用户对失败的注册任务发起重试时，若原任务失败类别为 `network` 且原邮箱满足可恢复条件，系统 SHALL 恢复原邮箱、把它领取给重试任务，并用它执行；否则 SHALL 保持现状从邮箱池领取新邮箱。
+用户对失败的注册任务发起重试时，若原任务失败类别为 `network` 且原邮箱可领取，系统 SHALL 将原邮箱领取给重试任务并用它执行。原条目为 `available` 时直接领取并保留回池次数。原条目为 `failed` 时先恢复并清零，再领取。原邮箱不可领取或原任务不属于 `network` 类别时，重试任务 SHALL 按现有规则获取新邮箱。
 
-可恢复条件：邮箱来自持久化邮箱池、条目状态为 `failed` 或 `available`、本地没有该邮箱的完整账号、没有活动注册任务占用该邮箱。恢复与领取 SHALL 是一个原子动作。
+可领取条件为邮箱来自持久化邮箱池、条目状态为 `failed` 或 `available`、本地没有该邮箱的完整账号，且没有活动注册任务占用该邮箱。需要恢复时，恢复与领取 SHALL 是一个原子动作。
 
-#### Scenario: 网络类失败后重试使用原邮箱
+#### Scenario: 原邮箱为 failed 时恢复并清零后领取
 
-- **WHEN** 用户对 `network` 类别失败的任务发起重试
-- **THEN** 重试任务使用原邮箱执行，不从邮箱池领取其它邮箱
+- **WHEN** 用户对 `network` 类别失败的任务发起重试，原邮箱条目为 `failed`、可领取且已有非零回池次数
+- **THEN** 系统恢复原邮箱并将回池次数清零，再把它领取给重试任务执行
 - **AND** 重试任务开始执行时，原邮箱条目状态为 `registering` 且归属该重试任务
 
 #### Scenario: 未知类失败后重试领取新邮箱
@@ -294,10 +363,10 @@
 - **WHEN** 用户对 `unknown` 或 `account` 类别失败的任务发起重试
 - **THEN** 重试任务保持现状，执行时从邮箱池领取新邮箱
 
-#### Scenario: 原邮箱已回池时不重复恢复
+#### Scenario: 原邮箱已回池时直接领取并保留计数
 
-- **WHEN** 用户对 `network` 类别失败的任务发起重试，原邮箱条目状态为 `available`
-- **THEN** 系统直接把原邮箱领取给重试任务，不调用恢复路径
+- **WHEN** 用户对 `network` 类别失败的任务发起重试，原邮箱条目为 `available`、可领取且已有非零回池次数
+- **THEN** 系统直接把原邮箱领取给重试任务，保留原有回池次数
 
 #### Scenario: 原邮箱已被停用时不恢复
 

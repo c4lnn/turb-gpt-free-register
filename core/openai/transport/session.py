@@ -19,6 +19,7 @@ from config import (
     REQUEST_TIMEOUT, pick_proxy, pick_browser_profile, validate_browser_profile,
     BROWSER_PROFILE_POOL, build_browser_environment,
 )
+from core.infra.http_diagnostics import exception_summary, safe_url
 
 
 logger = logging.getLogger(__name__)
@@ -167,6 +168,7 @@ class BrowserSession:
 
             # Auth Web 在同一份 document 内复用该 ID；真正发生页面导航时再轮换。
             self.document_navigation_id = str(uuid.uuid4())
+            self.auth_page: str = ""
 
             # ChatGPT 前端会话 ID：CES / Statsig / API 链路内保持稳定。
             if oai_session_id:
@@ -398,7 +400,8 @@ class BrowserSession:
     def _observe_cf_cookie_changes(self, url: str) -> None:
         current = self.cf_cookie_snapshot()
         if current != getattr(self, "_cf_cookie_seen", {}):
-            logger.info("[CF] Cookie 状态更新 url=%s keys=%s", url, sorted(current.keys()))
+            names = sorted({key.rsplit(":", 1)[-1] for key in current})
+            logger.info("[CF] Cookie 状态更新 url=%s keys=%s", safe_url(url), names)
             self._cf_cookie_seen = current
 
     def _enforce_proxy_quality(self) -> None:
@@ -500,7 +503,8 @@ class BrowserSession:
                     )
                     return geo
             except Exception as exc:
-                logger.debug(f"[指纹] 出口 IP 地理检测失败 endpoint={url}: {type(exc).__name__}: {exc}")
+                logger.debug("[指纹] 出口 IP 地理检测失败 endpoint=%s: %s",
+                             safe_url(url), exception_summary(exc))
                 continue
         with _GEO_CACHE_LOCK:
             _GEO_CACHE[cache_key] = {}
@@ -613,6 +617,19 @@ class BrowserSession:
         self.document_navigation_id = str(uuid.uuid4())
         return self.document_navigation_id
 
+    def reset_auth_document_navigation_context(self) -> str:
+        """进入新 Auth 文档上下文时清空 auth_page 并轮换 document_navigation_id。"""
+        self.auth_page = ""
+        return self.rotate_document_navigation_id()
+
+    def _attach_auth_page_header(self, headers: dict, auth_page: str | None = None) -> dict:
+        value = getattr(self, "auth_page", "") if auth_page is None else auth_page
+        if isinstance(value, str):
+            cleaned = value.strip()
+            if cleaned:
+                headers["openai-auth-page"] = cleaned
+        return headers
+
     def js_timezone_offset_min(self) -> int:
         """返回 JS Date.getTimezoneOffset() 语义：UTC-local，东八区为 -480。"""
         profile = getattr(self, "browser_profile", {}) or {}
@@ -652,7 +669,7 @@ class BrowserSession:
                     self.client_version, self.client_build_number,
                 )
         except Exception as exc:
-            logger.debug("[指纹] 解析 ChatGPT 登录页 build 失败：%s", exc)
+            logger.debug("[指纹] 解析 ChatGPT 登录页 build 失败：%s", exception_summary(exc))
 
     def _attach_frontend_api_headers(self, headers: dict) -> dict:
         """前端 API 统一头：BrowserProfile + oai 上下文 + Datadog。"""
@@ -802,26 +819,58 @@ class BrowserSession:
             no_cache=no_cache or target_login,
         )
 
-    def get_chatgpt_headers(self, referer: str = "https://chatgpt.com/login") -> dict:
+    def get_chatgpt_headers(
+        self,
+        referer: str = "https://chatgpt.com/login",
+        *,
+        include_high_entropy: bool = False,
+        content_type: str | None = "application/json",
+        origin: str | None = None,
+    ) -> dict:
         """获取带前端设备上下文和 Datadog 的 ChatGPT API 请求头。"""
-        headers = self._attach_fetch_headers(
-            self._get_browser_profile_headers(), accept="*/*", content_type="application/json", referer=referer,
+        headers = self._get_browser_profile_headers()
+        self._attach_high_entropy_client_hints(headers, include_high_entropy)
+        self._attach_fetch_headers(
+            headers, accept="*/*", content_type=content_type, referer=referer, origin=origin,
         )
         return self._attach_frontend_api_headers(headers)
+
+    def get_auth_session_dump_headers(
+        self,
+        referer: str = "https://auth.openai.com/",
+        *,
+        include_high_entropy: bool = False,
+        auth_page: str | None = None,
+    ) -> dict:
+        """Auth client_auth_session_dump GET；不携带 Content-Type/Origin 与 RUM/导航 ID。"""
+        headers = self._get_browser_profile_headers()
+        self._attach_high_entropy_client_hints(headers, include_high_entropy)
+        self._attach_fetch_headers(
+            headers,
+            accept="*/*",
+            content_type=None,
+            referer=referer,
+            origin=None,
+            priority=True,
+        )
+        return self._attach_auth_page_header(headers, auth_page)
 
     def get_auth_headers(
         self, referer: str = "https://auth.openai.com/create-account/password", *,
         include_high_entropy: bool = False, accept: str = "application/json",
         header_profile: HeaderProfile = HeaderProfile.STANDARD,
+        content_type: str | None = "application/json",
+        auth_page: str | None = None,
     ) -> dict:
         """Auth JSON fetch；RUM 按请求生成，文档 ID 仅取当前会话值。"""
         target_login = header_profile is HeaderProfile.PASSWORD_TOTP_LOGIN
         headers = self._get_browser_profile_headers()
         self._attach_high_entropy_client_hints(headers, include_high_entropy or target_login)
         self._attach_fetch_headers(
-            headers, accept=accept, content_type="application/json", referer=referer,
+            headers, accept=accept, content_type=content_type, referer=referer,
             origin="https://auth.openai.com", priority=not target_login,
         )
+        self._attach_auth_page_header(headers, auth_page)
         return self._attach_auth_rum_headers(headers)
 
     def get_auth_navigate_headers(
@@ -974,13 +1023,13 @@ class BrowserSession:
         if old_session is not None:
             try:
                 old_session.close()
-            except Exception:
-                logger.debug("[协议会话] 关闭旧传输会话失败", exc_info=True)
+            except Exception as exc:
+                logger.debug("[协议会话] 关闭旧传输会话失败：%s", exception_summary(exc))
         if old_relay is not None and old_relay is not new_relay:
             try:
                 old_relay.close()
-            except Exception:
-                logger.debug("[协议会话] 关闭旧代理 relay 失败", exc_info=True)
+            except Exception as exc:
+                logger.debug("[协议会话] 关闭旧代理 relay 失败：%s", exception_summary(exc))
 
         # 5. 重置本地熔断与 Cookie 观测状态（新 Jar 无 Cookie）。
         self.blocked_until = 0.0
@@ -1006,8 +1055,10 @@ class BrowserSession:
         retry_after = self._parse_retry_after(getattr(resp, "headers", {}).get("retry-after") if getattr(resp, "headers", None) else None)
         cool_down = retry_after if retry_after > 0 else (300 if status == 429 else 900)
         self.blocked_until = max(self.blocked_until, time.time() + min(cool_down, 3600))
-        self.blocked_reason = f"HTTP {status} from {url}"
-        logger.warning("[熔断] 当前会话收到 HTTP %s，进入冷却 %ss，停止后续请求：%s", status, min(cool_down, 3600), url)
+        diagnostic_url = safe_url(url)
+        self.blocked_reason = f"HTTP {status} from {diagnostic_url}"
+        logger.warning("[熔断] 当前会话收到 HTTP %s，进入冷却 %ss，停止后续请求：%s",
+                       status, min(cool_down, 3600), diagnostic_url)
         return resp
 
     def get(self, url: str, headers: dict = None, **kwargs):

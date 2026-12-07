@@ -18,7 +18,9 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
+from core.infra.http_diagnostics import exception_summary, safe_url
 from core.infra.wreq_session import WreqSession, _is_transient_failure
+from core.openai.auth.openai_auth import navigate_email_otp_send
 from core.openai.transport.session import BrowserSession
 
 
@@ -341,6 +343,9 @@ class WreqRedirectHeaderTests(unittest.TestCase):
                 seen.append((self.path, {name.lower(): value for name, value in self.headers.items()}))
                 if self.path == "/api/accounts/email-otp/send":
                     self.send_response(302)
+                    self.send_header("Location", "/verify-intermediate?auth_page=fixture-only-on-redirect")
+                elif self.path.startswith("/verify-intermediate?"):
+                    self.send_response(302)
                     self.send_header("Location", "/email-verification")
                 else:
                     self.send_response(200)
@@ -355,17 +360,14 @@ class WreqRedirectHeaderTests(unittest.TestCase):
         session = BrowserSession(proxy="", detect_exit_geo=False)
         try:
             origin = f"http://127.0.0.1:{server.server_port}"
-            headers = session.get_auth_navigate_headers(
-                referer=origin + "/", target_origin=origin,
-                include_high_entropy=True,
+            landing = navigate_email_otp_send(
+                session, origin + "/api/accounts/email-otp/send", include_high_entropy=True,
             )
-            response = session.get(
-                origin + "/api/accounts/email-otp/send",
-                headers=headers, allow_redirects=True,
-            )
-            self.assertEqual(response.status_code, 200)
+            self.assertEqual(landing, origin + "/email-verification")
+            self.assertEqual(session.auth_page, "fixture-only-on-redirect")
             self.assertEqual([path for path, _headers in seen], [
-                "/api/accounts/email-otp/send", "/email-verification",
+                "/api/accounts/email-otp/send", "/verify-intermediate?auth_page=fixture-only-on-redirect",
+                "/email-verification",
             ])
             expected = {
                 "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-full-version",
@@ -705,6 +707,49 @@ class WreqTransientRetryTests(unittest.TestCase):
         self.assertEqual(server.requests, 1)
         self.assertEqual(self._sleeps(), [1.5])
 
+    def test_retry_logs_safe_url_and_type_without_changing_mapped_cause(self):
+        url = "https://private-user:private-password@example.test/retry?token=private-query#private-fragment"
+        original = wreq.ConnectionError(f"private-error while sending {url}")
+        session = WreqSession("chrome152", retry_max_attempts=1)
+        self.addCleanup(session.close)
+        with mock.patch.object(session, "_client", mock.Mock()) as client:
+            client.request.side_effect = original
+            with self.assertLogs("core.infra.wreq_session", level="WARNING") as captured:
+                with self.assertRaises(requests.ConnectionError) as caught:
+                    session.get(url)
+
+        self.assertIs(caught.exception.__cause__, original)
+        self.assertIn(url, str(caught.exception))
+        self.assertEqual(client.request.call_count, 2)
+        self.assertEqual(client.request.call_args.args[1], url)
+        log = "\n".join(captured.output)
+        self.assertIn("1/1", log)
+        self.assertIn("ConnectionError", log)
+        self.assertIn("example.test/retry", log)
+        self.assertNotIn("private-", log)
+
+    def test_exception_summary_keeps_cause_and_safe_http_metadata(self):
+        url = "https://private-user:private-password@example.test/check?token=private-query#private-fragment"
+        response = requests.Response()
+        response.status_code = 403
+        response.url = url
+        response.headers.update({
+            "Content-Type": "text/html; private-parameter",
+            "CF-Ray": "ray123-LAX",
+            "CF-Mitigated": "challenge",
+            "Set-Cookie": "key=private-cookie",
+        })
+        exc = RuntimeError(f"private-message {url}")
+        exc.__cause__ = requests.HTTPError(f"private-cause {url}", response=response)
+        summary = exception_summary(exc)
+
+        for field in ("RuntimeError", "HTTPError", "status=403", "content_type=text/html",
+                      "cf_ray=ray123-LAX", "challenge=True", "example.test/check"):
+            self.assertIn(field, summary)
+        self.assertNotIn("private-", summary)
+        self.assertEqual(safe_url("/check?token=private-query#private-fragment"), "/check")
+        self.assertEqual(safe_url("https://[invalid?private-query"), "<unknown-url>")
+
     def test_retried_response_cookie_is_recorded_once(self):
         # 第 1 个连接握手前关闭，不可能带任何响应；第 2 个连接下发 Cookie。
         # Cookie 记录只应发生在成功那次：remember_response 恰好被调用 1 次。
@@ -770,10 +815,12 @@ class WreqTransientRetryTests(unittest.TestCase):
         self.addCleanup(server.close)
         self.addCleanup(session.close)
         with self.assertRaises(requests.ConnectionError) as caught:
-            session.get(server.url)
+            session.post(server.url, data=b"payload", allow_redirects=False)
         self.assertEqual(server.connections, 3)
+        self.assertEqual(server.requests, 0)
         self.assertEqual(self._sleeps(), [1.5, 3.0])
         self.assertIsInstance(caught.exception.__cause__, wreq.ConnectionError)
+        self.assertTrue(caught.exception.request_not_sent)
         self.assertIn("is_connect error", str(caught.exception))
 
     def test_handshake_rst_before_handshake_is_retried_like_fin(self):
@@ -800,13 +847,14 @@ class WreqTransientRetryTests(unittest.TestCase):
                 server = _FaultServer(default=action)
                 session = server.make_session()
                 try:
-                    with self.assertRaises(requests.ConnectionError):
-                        session.get(server.url)
+                    with self.assertRaises(requests.ConnectionError) as caught:
+                        session.post(server.url, data=b"payload", allow_redirects=False)
                 finally:
                     session.close()
                     server.close()
                 self.assertEqual(server.connections, 1)
                 self.assertEqual(server.requests, 1)
+                self.assertFalse(getattr(caught.exception, "request_not_sent", False))
                 self.assertEqual(self._sleeps(), [])
                 self.sleep.reset_mock()
 
@@ -862,6 +910,32 @@ class WreqTransientRetryTests(unittest.TestCase):
         self.assertIsInstance(caught.exception.__cause__, wreq.TimeoutError)
         self.assertEqual(str(caught.exception), str(caught.exception.__cause__))
 
+    def test_connect_failure_after_post_timeout_does_not_prove_unsent(self):
+        server = _FaultServer(["hang_after_request"], default="close_before_handshake")
+        session = server.make_session(timeout=self.TIMEOUT)
+        self.addCleanup(server.close)
+        self.addCleanup(session.close)
+        with self.assertRaises(requests.ConnectionError) as caught:
+            session.post(server.url, data=b"payload", allow_redirects=False)
+        self.assertEqual(server.connections, 3)
+        self.assertEqual(server.bodies, [b"payload"])
+        self.assertEqual(self._sleeps(), [1.5, 3.0])
+        self.assertIsInstance(caught.exception.__cause__, wreq.ConnectionError)
+        self.assertFalse(caught.exception.request_not_sent)
+
+    def test_tls_failure_without_response_can_prove_unsent_only_without_redirects(self):
+        error = wreq.TlsError("handshake failed")
+        session = WreqSession("chrome152", retry_max_attempts=0)
+        self.addCleanup(session.close)
+        for allow_redirects in (False, True):
+            with self.subTest(allow_redirects=allow_redirects), \
+                    mock.patch.object(session, "_client") as client, \
+                    self.assertRaises(requests.exceptions.SSLError) as caught:
+                client.request.side_effect = error
+                session.post("https://example.test/", allow_redirects=allow_redirects)
+            self.assertIs(caught.exception.__cause__, error)
+            self.assertEqual(caught.exception.request_not_sent, not allow_redirects)
+
     def test_three_read_timeouts_resend_identical_post(self):
         # 读响应超时连续 3 次：POST 被原样发出 3 次（重复提交由上层端点处理，design D1a）。
         server = _FaultServer(default="hang_after_request")
@@ -913,12 +987,13 @@ class WreqTransientRetryTests(unittest.TestCase):
         self.addCleanup(target.close)
         self.addCleanup(session.close)
         with self.assertRaises(requests.exceptions.ProxyError) as caught:
-            session.get(target.url)
+            session.post(target.url, data=b"payload", allow_redirects=False)
         # 代理失败映射为 ProxyError，而不是更宽的 ConnectionError（ProxyError 是它的子类）。
         self.assertIs(type(caught.exception), requests.exceptions.ProxyError)
         self.assertEqual(proxy.connects, 3)
         self.assertEqual(self._sleeps(), [1.5, 3.0])
         self.assertIsInstance(caught.exception.__cause__, wreq.ProxyConnectionError)
+        self.assertTrue(caught.exception.request_not_sent)
         self.assertEqual(target.connections, 0)
 
     def test_three_proxy_close_raise_proxy_error(self):

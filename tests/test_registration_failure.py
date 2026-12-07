@@ -145,7 +145,7 @@ class CloudflareChallengeTests(unittest.TestCase):
 
     def test_response_status_is_not_inspected_when_cf_mitigated_is_present(self):
         # 判定只看响应头，不看状态码：带 cf-mitigated: challenge 的响应无论状态码都归 network。
-        for status in (403, 503):
+        for status in (403, 409, 503):
             with self.subTest(status=status):
                 error = _http_error(status, {"cf-mitigated": CF_CHALLENGE})
                 self.assertEqual(classify_failure(error), FailureCategory.NETWORK)
@@ -214,6 +214,12 @@ class OtherFailureTests(unittest.TestCase):
     def test_registration_failure_is_unknown(self):
         self.assertEqual(classify_failure(_RegistrationFailure("x", "probe", "classification_probe_failed")),
                          FailureCategory.UNKNOWN)
+        self.assertEqual(
+            classify_failure(_RegistrationFailure("dump failed", "classification_probe", "account_state_unknown")),
+            FailureCategory.UNKNOWN,
+        )
+        self.assertEqual(classify_failure(AccountUnusableError("dump dead", "account_banned")), FailureCategory.ACCOUNT)
+        self.assertEqual(classify_failure(_http_error(403, {"cf-mitigated": CF_CHALLENGE})), FailureCategory.NETWORK)
 
     def test_password_rejections_are_unknown(self):
         self.assertEqual(classify_failure(PasswordRejectedError("x")), FailureCategory.UNKNOWN)

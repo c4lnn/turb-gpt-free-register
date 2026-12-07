@@ -5,8 +5,8 @@ import os
 import tempfile
 import unittest
 from contextlib import ExitStack
-from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pyotp
@@ -89,8 +89,7 @@ class NormalizeTotpSecretTests(unittest.TestCase):
 
 class AccountTotpManualDbTests(_TotpStoreFixtureMixin, unittest.TestCase):
     def test_json_add_unchanged_overwrite_busy_and_downstream(self):
-        recent_iso = datetime.now().isoformat(timespec="seconds")
-        stale_iso = (datetime.now() - timedelta(seconds=5000)).isoformat(timespec="seconds")
+        old_stamp = "2000-01-01T00:00:00"
         initial = [
             {
                 "id": 1,
@@ -109,15 +108,15 @@ class AccountTotpManualDbTests(_TotpStoreFixtureMixin, unittest.TestCase):
                 "id": 2,
                 "email": "busy@example.com",
                 "access_token": "at-2",
-                "totp_setup_status": "running",
-                "totp_setup_started_at": recent_iso,
+                "totp_setup_status": "queued",
+                "totp_setup_queued_at": old_stamp,
             },
             {
                 "id": 3,
                 "email": "stale@example.com",
                 "access_token": "at-3",
                 "totp_setup_status": "running",
-                "totp_setup_started_at": stale_iso,
+                "totp_setup_started_at": old_stamp,
             },
             {
                 "id": 4,
@@ -128,7 +127,7 @@ class AccountTotpManualDbTests(_TotpStoreFixtureMixin, unittest.TestCase):
         ]
         stack, _ = self._setup_json_store(initial)
         with stack:
-            res = db.set_account_totp_secret_manual(1, f"  {VALID_SECRET_A.lower()}== ")
+            res = db.set_account_totp_secret_manual(1, f"  {VALID_SECRET_A.lower()}== ", mode="add")
             self.assertEqual(res, {"ok": True, "updated": True, "unchanged": False})
             acc1 = db.get_account(1)
             self.assertEqual(acc1["totp_secret"], VALID_SECRET_A)
@@ -147,19 +146,24 @@ class AccountTotpManualDbTests(_TotpStoreFixtureMixin, unittest.TestCase):
             self.assertEqual(codex_oauth._account_totp_secret("already@example.com"), VALID_SECRET_A)
             self.assertRegex(codex_oauth._account_totp_code("already@example.com"), r"^\d{6}$")
 
-            prev_updated_at = acc1["updated_at"]
-            unchanged = db.set_account_totp_secret_manual(1, f"otpauth://totp/OpenAI?secret={VALID_SECRET_A}")
+            version = acc1["totp_version"]
+            unchanged = db.set_account_totp_secret_manual(
+                1, f"otpauth://totp/OpenAI?secret={VALID_SECRET_A}", mode="replace", expected_version=version,
+            )
             self.assertEqual(unchanged, {"ok": True, "updated": False, "unchanged": True})
-            self.assertEqual(db.get_account(1)["updated_at"], prev_updated_at)
+            self.assertEqual(db.get_account(1), acc1)
 
-            overwritten = db.set_account_totp_secret_manual(1, VALID_SECRET_B)
+            overwritten = db.set_account_totp_secret_manual(1, VALID_SECRET_B, mode="replace", expected_version=version)
             self.assertEqual(overwritten, {"ok": True, "updated": True, "unchanged": False})
             self.assertEqual(db.get_account(1)["totp_secret"], VALID_SECRET_B)
 
-            self.assertEqual(db.set_account_totp_secret_manual(2, VALID_SECRET_A), {"ok": False, "reason": "busy"})
-            self.assertEqual(db.set_account_totp_secret_manual(3, VALID_SECRET_A), {"ok": True, "updated": True, "unchanged": False})
-            self.assertEqual(db.set_account_totp_secret_manual(4, VALID_SECRET_A), {"ok": False, "reason": "not_found"})
-            self.assertEqual(db.set_account_totp_secret_manual(999, VALID_SECRET_A), {"ok": False, "reason": "not_found"})
+            for busy_id in (2, 3):
+                before = db.get_account(busy_id)
+                self.assertIsNone(db.claim_account_totp_setup(busy_id))
+                self.assertEqual(db.set_account_totp_secret_manual(busy_id, VALID_SECRET_A, mode="add")["reason"], "busy")
+                self.assertEqual(db.get_account(busy_id), before)
+            for absent_id in (4, 999):
+                self.assertEqual(db.set_account_totp_secret_manual(absent_id, VALID_SECRET_A, mode="add")["reason"], "not_found")
 
     def test_sqlite_set_account_totp_secret_manual(self):
         with tempfile.TemporaryDirectory() as td:
@@ -193,16 +197,54 @@ class AccountTotpManualDbTests(_TotpStoreFixtureMixin, unittest.TestCase):
                  patch.object(db, "_TOKENS_TXT", root / "tokens.txt"), \
                  patch.object(db, "_VIEWER_HTML", root / "viewer.html"):
                 res = db.set_account_totp_secret_manual(
-                    10, f"otpauth://totp/OpenAI:sqlite-2fa@example.com?secret={VALID_SECRET_A}",
+                    10, f"otpauth://totp/OpenAI:sqlite-2fa@example.com?secret={VALID_SECRET_A}", mode="add",
                 )
                 self.assertEqual(res, {"ok": True, "updated": True, "unchanged": False})
-                self.assertEqual(db.set_account_totp_secret_manual(11, VALID_SECRET_A), {"ok": False, "reason": "not_found"})
+                self.assertEqual(db.set_account_totp_secret_manual(11, VALID_SECRET_A, mode="add")["reason"], "not_found")
                 row10 = next(r for r in store.load("accounts") if r["id"] == 10)
                 self.assertEqual(row10["totp_secret"], VALID_SECRET_A)
                 extra10 = json.loads(row10["extra_json"])
                 self.assertEqual(extra10["registration_password"], "SqlitePassword#1")
                 self.assertNotIn("pending_tfa_secret", extra10)
                 self.assertEqual(extra10["twofa"]["status"], "enabled")
+                self.assertEqual(db.get_account(10)["totp_version"], row10["totp_version"])
+
+    def test_totp_version_tracks_real_writes_and_rejects_aba(self):
+        email = "legacy@example.com"
+        initial = [{"id": 1, "email": email, "totp_secret": VALID_SECRET_A, "registration_password": "OldPass!"}]
+        stack, _ = self._setup_json_store(initial)
+        with stack:
+            before = db.get_account(1)
+            legacy = before["totp_version"]
+            self.assertEqual(db.get_account(1)["totp_version"], legacy)
+            db.save_pending_totp_secret(email, VALID_SECRET_B)
+            self.assertEqual(db.get_account(1)["totp_version"], legacy)
+            db.promote_pending_totp_secret(email)
+            middle = db.get_account(1)["totp_version"]
+            self.assertNotEqual(middle, legacy)
+            db.insert_account(email=email, access_token="new-token", totp_secret=VALID_SECRET_A)
+            final = db.get_account(1)
+            self.assertNotIn(final["totp_version"], (legacy, middle))
+            self.assertEqual(final["password_version"], before["password_version"])
+            stale = db.set_account_totp_secret_manual(1, VALID_SECRET_B, mode="replace", expected_version=legacy)
+            self.assertEqual(stale["reason"], "conflict")
+            self.assertEqual(db.get_account_credentials(email)["totp_secret"], VALID_SECRET_A)
+
+    def test_startup_recovery_releases_only_the_interrupted_claim(self):
+        stack, _ = self._setup_json_store([{"id": 1, "email": "restart@example.com"}])
+        with stack:
+            original_version = db.get_account(1)["totp_version"]
+            interrupted = db.claim_account_totp_setup(1)
+            self.assertIsNotNone(interrupted)
+            self.assertTrue(db.mark_account_totp_setup_running(1, claim_id=interrupted))
+            self.assertEqual(db.recover_interrupted_totp_setups(), 1)
+            self.assertEqual(db.get_account(1)["totp_setup_status"], "failed")
+            self.assertEqual(db.get_account(1)["totp_version"], original_version)
+            new_claim = db.claim_account_totp_setup(1)
+            self.assertIsNotNone(new_claim)
+            self.assertFalse(db.update_account_totp_secret(1, {"ok": True, "totp_secret": VALID_SECRET_A}, claim_id=interrupted))
+            self.assertEqual(db.get_account(1)["totp_setup_status"], "queued")
+            self.assertIsNone(db.get_account_credentials("restart@example.com")["totp_secret"])
 
 
 class AccountTotpManualApiTests(_TotpStoreFixtureMixin, unittest.TestCase):
@@ -213,7 +255,6 @@ class AccountTotpManualApiTests(_TotpStoreFixtureMixin, unittest.TestCase):
         return client
 
     def test_api_totp_secret_lifecycle_conflicts_and_security(self):
-        recent_iso = datetime.now().isoformat(timespec="seconds")
         initial = [
             {
                 "id": 1,
@@ -232,8 +273,6 @@ class AccountTotpManualApiTests(_TotpStoreFixtureMixin, unittest.TestCase):
                 "id": 2,
                 "email": "queued@example.com",
                 "access_token": "at-2",
-                "totp_setup_status": "queued",
-                "totp_setup_queued_at": recent_iso,
             },
             {
                 "id": 3,
@@ -246,65 +285,81 @@ class AccountTotpManualApiTests(_TotpStoreFixtureMixin, unittest.TestCase):
             client = self._client()
 
             unauth_client = create_app(auth_code="test-auth").test_client()
-            self.assertEqual(
-                unauth_client.post("/api/accounts/1/totp-secret", json={"totp_secret": VALID_SECRET_A}).status_code,
-                401,
-            )
+            unauthorized = unauth_client.post("/api/accounts/1/totp-secret", json={"mode": "add", "totp_secret": VALID_SECRET_A})
+            self.assertEqual(unauthorized.status_code, 401)
+            self.assertIn("no-store", unauthorized.headers["Cache-Control"])
 
             for payload in (
                 {},
-                {"totp_secret": ""},
-                {"totp_secret": "   "},
-                {"totp_secret": None},
-                {"totp_secret": 123},
-                ["bad"],
-                {"totp_secret": "NOT-BASE32!"},
-                {"totp_secret": "AAAA"},
-                {"totp_secret": f"otpauth://hotp/OpenAI?secret={VALID_SECRET_A}"},
-                {"totp_secret": "otpauth://totp/OpenAI?issuer=OpenAI"},
+                ["bad"], {"totp_secret": VALID_SECRET_A},
+                {"mode": "override", "totp_secret": VALID_SECRET_A},
+                {"mode": "replace", "totp_secret": VALID_SECRET_A},
+                {"mode": "replace", "expected_version": "", "totp_secret": VALID_SECRET_A},
+                {"mode": "replace", "expected_version": [], "totp_secret": VALID_SECRET_A},
+                {"mode": "add", "expected_version": None, "totp_secret": VALID_SECRET_A},
+                *({"mode": "add", "totp_secret": value} for value in (
+                    "", "   ", None, 123, "NOT-BASE32!", "AAAA",
+                    f"otpauth://hotp/OpenAI?secret={VALID_SECRET_A}",
+                    f"otpauth://{VALID_SECRET_A}＠invalid/OpenAI", "otpauth://totp/OpenAI?issuer=OpenAI",
+                )),
             ):
                 resp = client.post("/api/accounts/1/totp-secret", json=payload)
                 self.assertEqual(resp.status_code, 400)
                 self.assertEqual(resp.headers.get("Cache-Control"), "no-store, max-age=0")
                 self.assertEqual(resp.headers.get("Pragma"), "no-cache")
                 self.assertFalse(resp.get_json()["ok"])
+                self.assertNotIn(VALID_SECRET_A, resp.get_data(as_text=True))
 
             for missing_id in (3, 999):
-                resp = client.post(f"/api/accounts/{missing_id}/totp-secret", json={"totp_secret": VALID_SECRET_A})
+                resp = client.post(f"/api/accounts/{missing_id}/totp-secret", json={"mode": "add", "totp_secret": VALID_SECRET_A})
                 self.assertEqual(resp.status_code, 404)
                 self.assertEqual(resp.headers.get("Cache-Control"), "no-store, max-age=0")
 
-            self.assertTrue(db.claim_account_totp_setup(2, trigger="manual"))
-            busy_resp = client.post("/api/accounts/2/totp-secret", json={"totp_secret": VALID_SECRET_A})
+            payload = {"mode": "add", "totp_secret": VALID_SECRET_A}
+            claim_id = db.claim_account_totp_setup(2, trigger="manual")
+            self.assertIsNotNone(claim_id)
+            busy_resp = client.post("/api/accounts/2/totp-secret", json=payload)
             self.assertEqual(busy_resp.status_code, 409)
-            self.assertEqual(busy_resp.headers.get("Cache-Control"), "no-store, max-age=0")
-
-            with patch.object(twofa_service, "is_running", return_value=True):
-                running_resp = client.post("/api/accounts/1/totp-secret", json={"totp_secret": VALID_SECRET_A})
-            self.assertEqual(running_resp.status_code, 409)
+            self.assertIn("no-store", busy_resp.headers["Cache-Control"])
+            self.assertTrue(db.mark_account_totp_setup_running(2, claim_id=claim_id))
+            self.assertEqual(client.post("/api/accounts/2/totp-secret", json=payload).status_code, 409)
+            row2 = db.get_account(2)
+            self.assertTrue(db.update_account_totp_secret(2, {"ok": True, "totp_secret": VALID_SECRET_B}, claim_id=claim_id))
+            stale_add = client.post("/api/accounts/2/totp-secret", json=payload)
+            self.assertEqual(stale_add.status_code, 409)
+            self.assertNotIn(VALID_SECRET_B, stale_add.get_data(as_text=True))
+            self.assertNotEqual(db.get_account(2)["totp_version"], row2["totp_version"])
+            self.assertEqual(db.get_account_credentials("queued@example.com")["totp_secret"], VALID_SECRET_B)
 
             with self.assertNoLogs(level=logging.INFO):
                 add_resp = client.post(
                     "/api/accounts/1/totp-secret",
-                    json={"totp_secret": f"  {VALID_SECRET_A.lower()}== "},
+                    json={"mode": "add", "totp_secret": f"  {VALID_SECRET_A.lower()}== "},
                 )
             self.assertEqual(add_resp.status_code, 200)
             self.assertEqual(add_resp.headers.get("Cache-Control"), "no-store, max-age=0")
             self.assertEqual(add_resp.headers.get("Pragma"), "no-cache")
             self.assertEqual(add_resp.get_json(), {"ok": True, "updated": True, "unchanged": False, "id": 1})
             self.assertNotIn(VALID_SECRET_A, add_resp.get_data(as_text=True))
+            self.assertIsNone(db.claim_account_totp_setup(1))
+            opened_row = next(r for r in client.get("/api/accounts").get_json() if r["id"] == 1)
+            replace = {"mode": "replace", "expected_version": opened_row["totp_version"]}
 
             unchanged_resp = client.post(
                 "/api/accounts/1/totp-secret",
-                json={"totp_secret": f"otpauth://totp/OpenAI?secret={VALID_SECRET_A}"},
+                json={**replace, "totp_secret": f"otpauth://totp/OpenAI?secret={VALID_SECRET_A}"},
             )
             self.assertEqual(unchanged_resp.status_code, 200)
             self.assertEqual(unchanged_resp.get_json(), {"ok": True, "updated": False, "unchanged": True, "id": 1})
 
-            overwrite_resp = client.post("/api/accounts/1/totp-secret", json={"totp_secret": VALID_SECRET_B})
+            overwrite_resp = client.post("/api/accounts/1/totp-secret", json={**replace, "totp_secret": VALID_SECRET_B})
             self.assertEqual(overwrite_resp.status_code, 200)
             self.assertEqual(overwrite_resp.get_json(), {"ok": True, "updated": True, "unchanged": False, "id": 1})
             self.assertNotIn(VALID_SECRET_B, overwrite_resp.get_data(as_text=True))
+            stale_replace = client.post("/api/accounts/1/totp-secret", json={**replace, "totp_secret": VALID_SECRET_B})
+            self.assertEqual(stale_replace.status_code, 409)
+            self.assertIn("no-store", stale_replace.headers["Cache-Control"])
+            self.assertNotIn(VALID_SECRET_B, stale_replace.get_data(as_text=True))
 
             list_resp = client.get("/api/accounts?paged=1&page=1&page_size=20")
             self.assertEqual(list_resp.status_code, 200)
@@ -314,6 +369,8 @@ class AccountTotpManualApiTests(_TotpStoreFixtureMixin, unittest.TestCase):
             self.assertEqual(item1["totp_setup_status"], "success")
             self.assertNotIn("totp_setup_error", item1)
             self.assertNotIn("totp_secret", item1)
+            self.assertNotEqual(item1["totp_version"], opened_row["totp_version"])
+            self.assertEqual(item1["password_version"], opened_row["password_version"])
             self.assertNotIn(VALID_SECRET_B, list_resp.get_data(as_text=True))
 
             code_resp = client.get("/api/accounts/1/totp-code")
@@ -329,6 +386,71 @@ class AccountTotpManualApiTests(_TotpStoreFixtureMixin, unittest.TestCase):
             login_resp = client.get("/api/accounts/1/secret?field=login_credentials")
             self.assertEqual(login_resp.status_code, 200)
             self.assertEqual(login_resp.get_json()["value"], f"user1@example.com---User1Pass!---{VALID_SECRET_B}")
+
+
+class AccountTotpQueueFailureTests(_TotpStoreFixtureMixin, unittest.TestCase):
+    def setUp(self):
+        self.email = "queue-failure@example.com"
+        stack, root = self._setup_json_store([{
+            "id": 1, "email": self.email, "access_token": "at-1",
+            "extra_json": json.dumps({"pending_tfa_secret": VALID_SECRET_A}),
+        }])
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.object(twofa_service, "_LOG_DIR", root / "twofa-logs"))
+        stack.enter_context(patch.object(twofa_service._email_cfg, "USE_EMAIL_SERVICE", True))
+        self.version = db.get_account(1)["totp_version"]
+        self.outstanding = twofa_service.queue_settings()["outstanding"]
+
+    def _enqueue(self):
+        return twofa_service.enqueue_account_totp_setup(account_id=1, email=self.email, access_token="at-1")
+
+    def _assert_released(self):
+        after = db.get_account(1)
+        self.assertEqual(after["totp_setup_status"], "failed")
+        self.assertEqual(after["totp_version"], self.version)
+        credentials = db.get_account_credentials(self.email)
+        self.assertIsNone(credentials["totp_secret"])
+        self.assertEqual(credentials["pending_tfa_secret"], VALID_SECRET_A)
+        self.assertEqual(twofa_service.queue_settings()["outstanding"], self.outstanding)
+
+    def test_queue_initialization_or_submission_failure_releases_claim(self):
+        for target, attribute in ((twofa_service, "_append_log"), (twofa_service._EXECUTOR, "submit")):
+            with self.subTest(stage=attribute), patch.object(target, attribute, side_effect=OSError(VALID_SECRET_A)):
+                result = self._enqueue()
+                self.assertFalse(result["accepted"])
+                self.assertNotIn(VALID_SECRET_A, result["error"])
+                self._assert_released()
+        self.assertTrue(db.set_account_totp_secret_manual(1, VALID_SECRET_B, mode="add")["updated"])
+
+    def test_worker_start_failure_releases_claim(self):
+        with patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, None, "test")), \
+             patch.object(twofa_service, "BrowserSession", side_effect=OSError(VALID_SECRET_A)):
+            queued = self._enqueue()
+            self.assertTrue(queued["accepted"])
+            self.assertFalse(queued["future"].result(timeout=5)["ok"])
+        self._assert_released()
+        self.assertNotIn(VALID_SECRET_A, twofa_service.log_path(self.email).read_text(encoding="utf-8"))
+
+    def test_failed_worker_commit_preserves_existing_pending_secret(self):
+        session = SimpleNamespace(proxy=None, device_id="device", fingerprint_summary_text=lambda: "test")
+        persist = db.update_account_totp_secret
+
+        def update(account_id, result, *, claim_id):
+            if result.get("ok"):
+                raise OSError("cannot persist the success result")
+            return persist(account_id, result, claim_id=claim_id)
+
+        def recover(_session, _email, **kwargs):
+            return kwargs["on_already_enabled"]()
+
+        with patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, None, "test")), \
+             patch.object(twofa_service, "BrowserSession", return_value=session), \
+             patch.object(twofa_service, "setup_2fa", side_effect=recover), \
+             patch.object(db, "update_account_totp_secret", side_effect=update):
+            queued = self._enqueue()
+            self.assertTrue(queued["accepted"])
+            self.assertFalse(queued["future"].result(timeout=5)["ok"])
+        self._assert_released()
 
 
 if __name__ == "__main__":

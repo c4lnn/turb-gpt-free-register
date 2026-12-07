@@ -3,6 +3,9 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
+from requests import Response
+from requests.exceptions import HTTPError
+
 import core.openai.account.account_export as account_export
 import core.openai.auth.openai_auth as openai_auth
 from core.openai.transport.session import HeaderProfile
@@ -419,6 +422,41 @@ class AccountExportTwofaTests(unittest.TestCase):
                 )
         activate.assert_not_called()
 
+    def test_inline_setup_does_not_log_secret_or_sensitive_verification_error(self):
+        secret = "fixture-totp-value"
+        response = Response()
+        response.status_code = 502
+        response.url = "https://chatgpt.com/backend-api/accounts/mfa_info?state=fixture-private"
+        error = HTTPError(f"Verification failed at {response.url}", response=response)
+        with patch.object(account_export, "_enroll_totp", return_value=(secret, "session-id")), \
+             patch.object(account_export, "human_delay"), \
+             patch.object(account_export, "_activate_totp"), \
+             patch.object(openai_auth, "get_mfa_enabled", side_effect=error), \
+             self.assertLogs(account_export.logger, level="INFO") as logs:
+            self.assertEqual(account_export.setup_2fa_inline(
+                Mock(), "access-token", on_pending_secret=Mock(),
+            ), secret)
+
+        output = "\n".join(logs.output)
+        self.assertIn("HTTPError status=502", output)
+        self.assertIn("chatgpt.com/backend-api/accounts/mfa_info", output)
+        self.assertNotIn("fixture-private", output)
+        self.assertNotIn(secret, output)
+
+    def test_inline_setup_forwards_high_entropy_only_when_enabled(self):
+        session = Mock()
+        with patch.object(account_export, "_enroll_totp", return_value=("secret", "session-id")) as enroll, \
+             patch.object(account_export, "human_delay"), \
+             patch.object(account_export, "_activate_totp") as activate, \
+             patch.object(account_export, "_verify_mfa_after_activation") as verify:
+            self.assertEqual(
+                account_export.setup_2fa_inline(session, "access-token", include_high_entropy=True),
+                "secret",
+            )
+        enroll.assert_called_once_with(session, "access-token", include_high_entropy=True)
+        activate.assert_called_once_with(session, "access-token", "secret", "session-id", include_high_entropy=True)
+        verify.assert_called_once_with(session, "access-token", include_high_entropy=True)
+
     def test_setup_still_fetches_one_fresh_code_after_401(self):
         session = _OtpSession([_Response(401), _Response(200, {"continue_url": "https://chatgpt.com/api/auth/callback/openai"})])
         state = {
@@ -657,6 +695,25 @@ class AccountExportTwofaTests(unittest.TestCase):
 
         self.assertEqual(session.reset_count, 1)
 
+
+    def test_setup_twofa_stops_when_strict_probe_returns_http_403(self):
+        denied = Response()
+        denied.status_code = 403
+        denied.headers["cf-mitigated"] = "challenge"
+        session = _ReauthSession([_Response(200)], [denied])
+        auth_url = "https://auth.openai.com/api/accounts/authorize?state=test"
+
+        with patch.object(account_export, "_trigger_reauth_with_retry", return_value=auth_url), \
+                patch.object(account_export, "human_delay"), \
+                patch.object(openai_auth, "request_sentinel_token", return_value={"token": "continue"}), \
+                patch.object(openai_auth, "build_sentinel_header", return_value=("sentinel-header", None)):
+            with self.assertRaisesRegex(RuntimeError, "authorize_continue .*HTTP 403"):
+                account_export.setup_2fa(session, "user@example.test")
+
+        self.assertEqual(
+            [request[0] for request in session.posts],
+            ["https://auth.openai.com/api/accounts/authorize/continue"],
+        )
 
     def test_reauth_navigation_id_is_reused_by_authorize_password_and_otp_posts(self):
         auth_url = "https://auth.openai.com/api/accounts/authorize?state=test"

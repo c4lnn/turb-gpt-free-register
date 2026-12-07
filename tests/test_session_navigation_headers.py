@@ -182,6 +182,14 @@ class SessionNavigationHeaderTests(unittest.TestCase):
             lambda **kwargs: session.get_chatgpt_navigate_headers(
                 "https://auth.openai.com/", user_initiated=False, **kwargs,
             ),
+            session.get_chatgpt_headers,
+            lambda **kwargs: session.get_chatgpt_headers(
+                "https://chatgpt.com/", content_type=None, **kwargs,
+            ),
+            lambda **kwargs: session.get_chatgpt_headers(
+                "https://chatgpt.com/", origin="https://chatgpt.com", **kwargs,
+            ),
+            session.get_auth_session_dump_headers,
         )
         for index, build in enumerate(builders):
             with self.subTest(scene=index):
@@ -365,6 +373,33 @@ class SessionNavigationHeaderTests(unittest.TestCase):
                 {name: session.browser_profile[key] for name, key in self.HIGH_ENTROPY_FIELDS.items()},
             )
 
+    def test_chatgpt_headers_preserves_default_and_supports_optional_overrides(self):
+        session = self._session_stub()
+        default = session.get_chatgpt_headers("https://chatgpt.com/")
+        self.assertEqual(default["content-type"], "application/json")
+        self.assertNotIn("origin", default)
+        self.assertTrue(set(self.HIGH_ENTROPY_FIELDS).isdisjoint(default))
+
+        get_headers = session.get_chatgpt_headers(
+            "https://chatgpt.com/", content_type=None, include_high_entropy=True,
+        )
+        self.assertNotIn("content-type", get_headers)
+        self.assertNotIn("origin", get_headers)
+        self.assertEqual(
+            {name: get_headers[name] for name in self.HIGH_ENTROPY_FIELDS},
+            {name: session.browser_profile[key] for name, key in self.HIGH_ENTROPY_FIELDS.items()},
+        )
+
+        post_headers = session.get_chatgpt_headers(
+            "https://chatgpt.com/", origin="https://chatgpt.com", include_high_entropy=True,
+        )
+        self.assertEqual(post_headers["content-type"], "application/json")
+        self.assertEqual(post_headers["origin"], "https://chatgpt.com")
+        self.assertEqual(
+            {name: post_headers[name] for name in self.HIGH_ENTROPY_FIELDS},
+            {name: session.browser_profile[key] for name, key in self.HIGH_ENTROPY_FIELDS.items()},
+        )
+
     def test_high_entropy_validation_rejects_each_missing_or_empty_profile_value(self):
         session = self._session_stub()
         complete = dict(session.browser_profile)
@@ -377,6 +412,8 @@ class SessionNavigationHeaderTests(unittest.TestCase):
             lambda: session.get_nextauth_csrf_headers("https://chatgpt.com/", include_high_entropy=True),
             lambda: session.get_nextauth_signin_headers("https://chatgpt.com/", include_high_entropy=True),
             lambda: session.get_chatgpt_navigate_headers(include_high_entropy=True),
+            lambda: session.get_chatgpt_headers(include_high_entropy=True),
+            lambda: session.get_auth_session_dump_headers(include_high_entropy=True),
         )
         for header, key in self.HIGH_ENTROPY_FIELDS.items():
             for invalid in (None, "", " ", 0):
@@ -443,6 +480,8 @@ class SessionNavigationHeaderTests(unittest.TestCase):
             lambda: session.get_nextauth_csrf_headers("https://chatgpt.com/", include_high_entropy=True),
             lambda: session.get_nextauth_signin_headers("https://chatgpt.com/", include_high_entropy=True),
             lambda: session.get_chatgpt_navigate_headers(include_high_entropy=True),
+            lambda: session.get_chatgpt_headers(include_high_entropy=True),
+            lambda: session.get_auth_session_dump_headers(include_high_entropy=True),
         ):
             with self.assertRaisesRegex(ValueError, "仅支持 Chromium"):
                 build()
@@ -463,6 +502,8 @@ class SessionNavigationHeaderTests(unittest.TestCase):
             lambda: session.get_nextauth_csrf_headers("https://chatgpt.com/", include_high_entropy=True),
             lambda: session.get_nextauth_signin_headers("https://chatgpt.com/", include_high_entropy=True),
             lambda: session.get_chatgpt_navigate_headers(include_high_entropy=True),
+            lambda: session.get_chatgpt_headers(include_high_entropy=True),
+            lambda: session.get_auth_session_dump_headers(include_high_entropy=True),
         )
         for index, build in enumerate(builders):
             with self.subTest(scene=index):
@@ -513,8 +554,68 @@ class SessionNavigationHeaderTests(unittest.TestCase):
             session.get_nextauth_csrf_headers("https://chatgpt.com/", header_profile=profile),
             session.get_auth_navigate_headers(header_profile=profile),
             session.get_sentinel_headers(header_profile=profile),
+            session.get_auth_session_dump_headers(include_high_entropy=True),
         ):
             self.assertTrue(self.RUM_FIELDS.isdisjoint(headers))
+
+    def test_auth_session_dump_headers_and_auth_page_context_contract(self):
+        with self._new_session() as session:
+            self.assertEqual(session.auth_page, "")
+            default_dump = session.get_auth_session_dump_headers()
+            self.assertEqual(default_dump["accept"], "*/*")
+            self.assertEqual(default_dump["referer"], "https://auth.openai.com/")
+            self.assertEqual(default_dump["sec-fetch-site"], "same-origin")
+            self.assertEqual(default_dump["sec-fetch-mode"], "cors")
+            self.assertEqual(default_dump["sec-fetch-dest"], "empty")
+            self.assertEqual(default_dump["priority"], "u=1, i")
+            for forbidden in (
+                "content-type", "origin",
+                "x-access-flow-invocation-id", "x-openai-document-navigation-id",
+                "traceparent", "tracestate", "x-datadog-trace-id", "x-datadog-parent-id",
+                "openai-auth-page",
+                *self.HIGH_ENTROPY_FIELDS,
+            ):
+                self.assertNotIn(forbidden, default_dump)
+
+            default_auth = session.get_auth_headers()
+            self.assertNotIn("openai-auth-page", default_auth)
+            self.assertEqual(default_auth["content-type"], "application/json")
+
+            session.auth_page = "synthetic-ap-1"
+            dump_with_state = session.get_auth_session_dump_headers(include_high_entropy=True)
+            self.assertEqual(dump_with_state["openai-auth-page"], "synthetic-ap-1")
+            self.assertEqual(
+                {name: dump_with_state[name] for name in self.HIGH_ENTROPY_FIELDS},
+                {name: session.browser_profile[key] for name, key in self.HIGH_ENTROPY_FIELDS.items()},
+            )
+            self.assertTrue(self.RUM_FIELDS.isdisjoint(dump_with_state))
+            self.assertNotIn("content-type", dump_with_state)
+            self.assertNotIn("origin", dump_with_state)
+
+            auth_with_state = session.get_auth_headers(include_high_entropy=True)
+            self.assertEqual(auth_with_state["openai-auth-page"], "synthetic-ap-1")
+            self.assertEqual(auth_with_state["content-type"], "application/json")
+
+            auth_explicit = session.get_auth_headers(
+                "https://auth.openai.com/", accept="*/*", content_type=None, auth_page="synthetic-ap-2",
+            )
+            self.assertEqual(auth_explicit["openai-auth-page"], "synthetic-ap-2")
+            self.assertEqual(auth_explicit["accept"], "*/*")
+            self.assertEqual(auth_explicit["origin"], "https://auth.openai.com")
+            self.assertNotIn("content-type", auth_explicit)
+
+            auth_suppressed = session.get_auth_headers(auth_page="")
+            dump_suppressed = session.get_auth_session_dump_headers(auth_page="")
+            self.assertNotIn("openai-auth-page", auth_suppressed)
+            self.assertNotIn("openai-auth-page", dump_suppressed)
+
+            old_nav_id = session.document_navigation_id
+            new_nav_id = session.reset_auth_document_navigation_context()
+            self.assertEqual(session.auth_page, "")
+            self.assertEqual(session.document_navigation_id, new_nav_id)
+            self.assertNotEqual(new_nav_id, old_nav_id)
+            self.assertNotIn("openai-auth-page", session.get_auth_session_dump_headers())
+            self.assertNotIn("openai-auth-page", session.get_auth_headers())
 
     def test_credential_attachment_only_adds_supplied_validated_tokens(self):
         for sentinel_header in (None, "", "validated-main"):
@@ -589,6 +690,28 @@ class SessionNavigationHeaderTests(unittest.TestCase):
             self.assertIn(f"oai-locale={session.navigator_language()}", header)
         finally:
             session.close()
+
+    def test_cookie_and_circuit_breaker_diagnostics_use_safe_url(self):
+        session = self._new_session()
+        self.addCleanup(session.close)
+        self._add_jar_cookie(session, name="__cf_bm", value="private-cookie", domain=".cookie.test")
+        url = "https://private-user:private-password@example.test/authorize?code=private-query#private-fragment"
+        response = SimpleNamespace(status_code=429, headers={"retry-after": "25"}, url=url)
+        with patch.object(session.session, "get", return_value=response) as get:
+            with self.assertLogs("core.openai.transport.session", level="INFO") as captured:
+                self.assertIs(session.get(url), response)
+            self.assertEqual(get.call_args.args[0], url)
+        with self.assertRaisesRegex(RuntimeError, "HTTP 429 from example.test/authorize") as caught:
+            session.get(url)
+
+        cookie_log, breaker_log = captured.output
+        self.assertIn("example.test/authorize", cookie_log)
+        self.assertIn("keys=['__cf_bm']", cookie_log)
+        self.assertIn("example.test/authorize", breaker_log)
+        self.assertIn("HTTP 429", breaker_log)
+        self.assertIn("25s", breaker_log)
+        self.assertEqual(session.blocked_reason, "HTTP 429 from example.test/authorize")
+        self.assertNotIn("private-", cookie_log + breaker_log + str(caught.exception))
 
     # ---- 服务端设备初始化策略与遗留复用隔离 ----
 

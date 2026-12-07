@@ -22,6 +22,7 @@ from core.openai.register.registration_flow import run_registration
 from core.infra import db
 from core.infra import job_context
 from core.infra.contracts.account_status import codex_auth_status
+from core.infra.http_diagnostics import exception_summary
 
 logger = logging.getLogger(__name__)
 
@@ -87,12 +88,12 @@ def _prepare_registration_args() -> tuple[str | None, str, str]:
 
 
 def _release_unconsumed_job_email(
-    email: str | None, reason: str, *, reusable: bool, job_id: int | None = None,
+    email: str | None, reason: str, *, reusable: bool,
 ) -> None:
     """任务结束时处理它领取的邮箱：``reusable=True`` 回池，否则标 failed。
 
     只在池行仍是 ``registering`` 时生效；已回池、已标 failed 或已保存账号的邮箱不会被改动。
-    ``reusable`` 由调用方按失败类别显式传入，停止路径固定传 ``False``。
+    ``reusable`` 由失败类别决定。
     """
     # 已有账号登录失败只影响任务，不动它的邮箱。
     if job_context.is_current_account_task():
@@ -107,60 +108,23 @@ def _release_unconsumed_job_email(
             reusable=reusable,
             note=f"任务失败: {reason[:180]}",
         )
-    except Exception:
-        logger.exception("[Service] 处理未消耗邮箱失败: %s", email)
+    except Exception as exc:
+        logger.error("[Service] 处理未消耗邮箱失败: %s", exception_summary(exc))
 
 
-def _is_final_session_access_token_timeout(error: object) -> bool:
-    """
-    识别注册最后一步已经返回 /api/auth/session 200 但没有 accessToken 的失败。
-    这种邮箱后续继续注册通常会卡在同一状态，按要求直接停用邮箱池条目。
-    """
-    text = str(error or "")
-    if not text:
-        return False
-    return (
-        "等待 /api/auth/session accessToken 超时" in text
-        and "WARNING_BANNER" in text
-        and "'_http_status': 200" in text
-    )
-
-
-def _should_disable_failed_registration_email(error: object) -> bool:
-    """需要直接停用邮箱的注册失败类型。"""
-    text = str(error or "")
-    if not text:
-        return False
-    return (
-        _is_final_session_access_token_timeout(text)
-        or "邮箱提交后进入登录密码页" in text
-        or "auth.openai.com/log-in/password" in text
-        or "/log-in/password" in text
-    )
-
-
-def _disable_job_email(email: str | None, reason: str) -> bool:
-    """把本次任务邮箱停用，避免后续再次领取。"""
-    if job_context.is_current_account_task():
-        return False
+def _release_stopped_job_email(job_id: int, email: str | None) -> None:
+    """释放该任务仍占用的邮箱。临时邮箱清理进程上下文。"""
     if not email:
-        return False
+        return
     try:
-        # 后置 Codex/Flow 失败不能把已经落库的账号改成 disabled。
-        if db.is_complete_account(db.get_account_by_email(email)):
-            db.mark_registration_success(email)
-            return False
-        changed = db.disable_registration_email(email, reason=f"自动停用: {reason[:180]}")
-        if not changed:
-            # 临时 provider 没有持久化池记录，但仍需清理本次地址上下文。
-            from core.mail.email_provider import release_email
+        if db.release_stopped_registration_email(email, job_id=job_id) is None:
+            from core.mail.email_provider import release_email, resolve_email_source
 
-            release_email(email, status="disabled", note=f"自动停用: {reason[:180]}")
-        logger.warning("[Service] 已自动停用邮箱: email=%s changed=%s reason=%s", email, changed, reason[:220])
-        return changed
-    except Exception:
-        logger.exception("[Service] 自动停用邮箱失败: %s", email)
-        return False
+            if (resolve_email_source(email) in {"cloudflare", "remail"}
+                    and not db.is_complete_account(db.get_account_by_email(email))):
+                release_email(email, status="failed", note="用户手动停止")
+    except Exception as exc:
+        logger.error("[Service] 停止后释放邮箱失败: %s", exception_summary(exc))
 
 
 def _normalize_workers(max_workers: int | None) -> int:
@@ -254,155 +218,83 @@ class _JobLogContext:
 
 
 def _run_one_job(job_id: int, log_file: str) -> None:
-    """单任务入口（线程池里跑这个）。"""
-    log_logger = logging.getLogger(__name__)
-    job_context.activate_job(job_id)
+    """在线程池执行注册，并提交一次任务与邮箱结算。"""
+    with job_context.registration_job_transition():
+        current = db.get_job(job_id)
+        if not current or current.get("status") != "pending":
+            return
+        job_context.activate_job(job_id)
+        db.update_job(job_id, status="running", started_at=datetime.now().isoformat(timespec="seconds"))
 
-    # 取消检查：用户可能在任务排队期间点了"取消排队"，把 status 改成了 cancelled。
-    # 因为 Future 已经 submit 进线程池无法撤回，只能在真正执行前自检一下，跳过 cancelled 的。
-    current = db.get_job(job_id)
-    if not current:
-        log_logger.info(f"[Job {job_id}] 任务记录已删除，跳过执行")
-        job_context.deactivate_job(job_id)
-        return
-    if current.get("status") == "cancelled":
-        log_logger.info(f"[Job {job_id}] 已被用户取消，跳过执行")
-        job_context.deactivate_job(job_id)
-        return
+    email = str(current.get("email") or "").strip() or None
 
-    db.update_job(job_id, status="running", started_at=datetime.now().isoformat(timespec="seconds"))
+    def _on_email_acquired(acquired_email: str) -> None:
+        nonlocal email
+        email = acquired_email
+        db.update_job(job_id, email=email)
+        logger.info("[Job %s] 已领取邮箱: %s", job_id, email)
 
-    email: str | None = None
     try:
         with _JobLogContext(log_file):
-            log_logger.info(f"[Job {job_id}] 开始注册任务")
-            # 任务行上已有邮箱（重试子任务复用原邮箱）时直接用它，不再从配置取。
-            prepared_email, name, birthday = _prepare_registration_args()
-            email = str(current.get("email") or "").strip() or prepared_email
-            db.update_job(job_id, email=email)
-            job_context.check_stop_requested()
-            def _on_email_acquired(acquired_email: str) -> None:
-                nonlocal email
-                email = str(acquired_email or "").strip() or None
-                if email:
-                    db.update_job(job_id, email=email)
-                    log_logger.info(f"[Job {job_id}] 页面已找到邮箱输入框，已分配邮箱: {email}")
-
-            result = run_registration(
-                email=email,
-                name=name,
-                birthday=birthday,
-                on_email_acquired=_on_email_acquired,
-            )
-            if isinstance(result, dict) and isinstance(result.get("registration"), dict):
+            logger.info("[Job %s] 开始注册任务", job_id)
+            interrupted = False
+            try:
+                prepared_email, name, birthday = _prepare_registration_args()
+                email = email or prepared_email
+                db.update_job(job_id, email=email)
+                job_context.check_stop_requested()
+                result = run_registration(
+                    email=email, name=name, birthday=birthday, on_email_acquired=_on_email_acquired,
+                )
+            except job_context.StopRequested:
+                result = {}
+                interrupted = True
+            except Exception as exc:
+                result = {
+                    "error": exception_summary(exc),
+                    "error_code": getattr(exc, "category", None),
+                    "error_stage": getattr(exc, "stage", None),
+                    "failure_category": classify_failure(exc),
+                }
+            if isinstance(result.get("registration"), dict):
                 job_context.record_progress(result["registration"])
-            if job_context.is_stop_requested(job_id):
-                _release_unconsumed_job_email(email, "用户手动停止", reusable=False)
-                db.update_job(
-                    job_id,
-                    status="stopped",
-                    network_traffic=(result or {}).get("network_traffic") if isinstance(result, dict) else None,
-                    registration=job_context.progress(),
-                    error="用户手动停止",
-                    completed_at=datetime.now().isoformat(timespec="seconds"),
-                )
-                log_logger.warning(f"[Job {job_id}] 已按用户请求停止")
-                return
-            if isinstance(result, dict) and (result.get("success") or result.get("partial")):
-                partial = bool(result.get("partial")) and not result.get("success")
-                db.update_job(
-                    job_id,
-                    status="partial_success" if partial else "success",
-                    email=result.get("email"),
-                    account_id=result.get("account_id"),
-                    network_traffic=result.get("network_traffic"),
-                    registration=job_context.progress(),
-                    error=(result.get("error") or None) if partial else None,
-                    completed_at=datetime.now().isoformat(timespec="seconds"),
-                )
-                if partial:
-                    log_logger.warning(
-                        f"[Job {job_id}] 部分成功: {result.get('email')}，{result.get('error') or ''}"
-                    )
-                else:
-                    log_logger.info(f"[Job {job_id}] 成功: {result.get('email')}")
-            else:
-                # 注意：失败也可能伴随 account_id（如 Codex 失败但账号已注册成功）
-                err = (result or {}).get("error") if isinstance(result, dict) else "unknown"
-                result_email = (result or {}).get("email") if isinstance(result, dict) else None
-                failure_category = (result or {}).get("failure_category") if isinstance(result, dict) else None
-                db.update_job(
-                    job_id,
-                    status="failed",
-                    email=result_email,
-                    account_id=(result or {}).get("account_id") if isinstance(result, dict) else None,
-                    network_traffic=(result or {}).get("network_traffic") if isinstance(result, dict) else None,
-                    error=str(err)[:500],
-                    error_code=(result or {}).get("error_code") if isinstance(result, dict) else None,
-                    error_stage=(result or {}).get("error_stage") if isinstance(result, dict) else None,
-                    failure_category=failure_category,
-                    registration=job_context.progress(),
-                    completed_at=datetime.now().isoformat(timespec="seconds"),
-                )
-                email_to_handle = str(result_email or email or "").strip()
-                email_settled = bool(result.get("email_settled")) if isinstance(result, dict) else False
-                if _should_disable_failed_registration_email(err):
-                    _disable_job_email(email_to_handle, str(err))
-                elif not email_settled:
-                    _release_unconsumed_job_email(
-                        email_to_handle, str(err), reusable=(failure_category == "network"),
-                    )
-                log_logger.error(
-                    "[Job %s] 失败: stage=%s error_code=%s category=%s reason=%s",
-                    job_id,
-                    (result or {}).get("error_stage") if isinstance(result, dict) else None,
-                    (result or {}).get("error_code") if isinstance(result, dict) else None,
-                    failure_category,
-                    err,
-                )
-    except job_context.StopRequested as exc:
-        _release_unconsumed_job_email(email, str(exc), reusable=False)
-        log_logger.warning(f"[Job {job_id}] 已停止: {exc}")
-        db.update_job(
-            job_id,
-            status="stopped",
-            error="用户手动停止",
-            registration=job_context.progress(),
-            completed_at=datetime.now().isoformat(timespec="seconds"),
-        )
-    except Exception as exc:
-        # 停止检查必须先于邮箱处理：停止期间撞上网络类异常时，邮箱不能回池并计入回池次数。
-        if job_context.is_stop_requested(job_id):
-            _release_unconsumed_job_email(email, "用户手动停止", reusable=False)
-            log_logger.warning(f"[Job {job_id}] 停止中捕获异常，按停止处理: {type(exc).__name__}: {exc}")
-            db.update_job(
-                job_id,
-                status="stopped",
-                error="用户手动停止",
-                registration=job_context.progress(),
-                completed_at=datetime.now().isoformat(timespec="seconds"),
-            )
-            return
-        # 这条路径下 run_registration 没有接住异常，进度快照里还没有失败类别，只能对异常本身分类。
-        failure_category = classify_failure(exc)
-        err_text = f"{type(exc).__name__}: {exc}"
-        if _should_disable_failed_registration_email(err_text):
-            _disable_job_email(email, err_text)
-        else:
-            _release_unconsumed_job_email(email, err_text, reusable=(failure_category == "network"))
-        log_logger.exception(f"[Job {job_id}] 异常")
-        db.update_job(
-            job_id,
-            status="failed",
-            error=f"{type(exc).__name__}: {exc}"[:500],
-            error_code=getattr(exc, "category", None),
-            error_stage=getattr(exc, "stage", None),
-            failure_category=failure_category,
-            registration=job_context.progress(),
-            completed_at=datetime.now().isoformat(timespec="seconds"),
-        )
+            with job_context.registration_job_transition():
+                _finish_registration_job(job_id, result.get("email") or email, result, interrupted)
     finally:
         job_context.deactivate_job(job_id)
+
+
+def _finish_registration_job(job_id: int, email: str | None, result: dict, interrupted: bool) -> None:
+    fields = {
+        "email": email,
+        "account_id": result.get("account_id"),
+        "network_traffic": result.get("network_traffic"),
+        "registration": job_context.progress(),
+        "completed_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    if interrupted or job_context.is_stop_requested(job_id):
+        _release_stopped_job_email(job_id, email)
+        db.update_job(job_id, status="stopped", error="用户手动停止", **fields)
+        logger.warning("[Job %s] 已按用户请求停止", job_id)
+        return
+    if result.get("success") or result.get("partial"):
+        partial = bool(result.get("partial")) and not result.get("success")
+        status = "partial_success" if partial else "success"
+        db.update_job(job_id, status=status, error=result.get("error") if partial else None, **fields)
+        logger.log(logging.WARNING if partial else logging.INFO, "[Job %s] %s: %s", job_id, status, email)
+        return
+
+    error = str(result.get("error") or "unknown")
+    category = result.get("failure_category")
+    _release_unconsumed_job_email(email, error, reusable=(category == "network"))
+    db.update_job(
+        job_id, status="failed", error=error[:500], error_code=result.get("error_code"),
+        error_stage=result.get("error_stage"), failure_category=category, **fields,
+    )
+    logger.error(
+        "[Job %s] 失败: stage=%s error_code=%s category=%s reason=%s",
+        job_id, result.get("error_stage"), result.get("error_code"), category, error,
+    )
 
 
 def _run_codex_retry_job(job_id: int, log_file: str, email: str, account_id: int) -> None:
@@ -489,6 +381,7 @@ def submit_registration(count: int = 1, email_source: str | None = None, workers
                     int(job["id"]),
                     status="failed",
                     error=f"队列提交失败：{type(exc).__name__}: {exc}"[:500],
+                    failure_category="unknown",
                     completed_at=datetime.now().isoformat(timespec="seconds"),
                 )
                 logger.exception("[Service] 注册任务 #%s 提交线程池失败", job["id"])
@@ -671,6 +564,7 @@ def retry_job(job_id: int, workers: int | None = None) -> dict:
             status="failed",
             email=email if claimed_original_email else None,
             error=f"队列提交失败：{type(exc).__name__}: {exc}"[:500],
+            failure_category="unknown" if action == "registration" else None,
             completed_at=datetime.now().isoformat(timespec="seconds"),
         )
         logger.exception("[Service] 重试任务 #%s 提交线程池失败", job["id"])
@@ -713,12 +607,19 @@ def cancel_pending_jobs() -> int:
 
 def request_stop_job(job_id: int) -> dict:
     """手动停止单个注册任务。pending 直接取消；running 设置停止标记，运行线程会在检查点退出。"""
+    with job_context.registration_job_transition():
+        return _request_stop_job(job_id)
+
+
+def _request_stop_job(job_id: int) -> dict:
     job = db.get_job(job_id)
     if not job:
         return {"ok": False, "error": "任务不存在", "status": 404}
     status = job.get("status")
     now_iso = datetime.now().isoformat(timespec="seconds")
     if status == "pending":
+        if job.get("job_type") != "codex_retry":
+            _release_stopped_job_email(job_id, job.get("email"))
         db.update_job(job_id, status="cancelled", completed_at=now_iso, error="用户手动停止/取消排队")
         _append_job_log(job_id, "用户手动停止：任务尚未运行，已取消排队。")
         return {"ok": True, "message": "排队任务已取消", "job_id": job_id, "state": "cancelled"}
@@ -730,16 +631,13 @@ def request_stop_job(job_id: int) -> dict:
             # Web 服务重启、线程异常退出、历史残留 stopping，或之前手动停止时只创建了 stop event
             # 但没有真实线程实例：直接落为 stopped，避免永远卡在“停止中”。
             job_context.discard_stop_state(int(job_id))
+            if job.get("job_type") != "codex_retry":
+                _release_stopped_job_email(job_id, job.get("email"))
             db.update_job(
                 job_id,
                 status="stopped",
                 completed_at=now_iso,
                 error="用户手动停止（任务实例不存在）",
-            )
-            _release_unconsumed_job_email(
-                str(job.get("email") or "").strip() or None,
-                "任务实例不存在，确认未继续执行",
-                reusable=False,
             )
             _append_job_log(job_id, "用户手动停止：未找到运行中的任务实例，已直接标记为已停止。")
             logger.warning("[Service] 用户停止任务 #%s：任务实例不存在，已直接标记 stopped", job_id)

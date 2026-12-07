@@ -201,6 +201,8 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
         for call in session.post.call_args_list:
             headers = CaseInsensitiveDict(call.kwargs["headers"])
             self.assertEqual(headers["authorization"], "Bearer synthetic-token")
+            self.assertEqual(headers["origin"], "https://chatgpt.com")
+            self.assertEqual(headers["content-type"], "application/json")
             self.assertEqual(headers["oai-device-id"], session.device_id)
             self.assertEqual(headers["oai-language"], "ja-JP")
             self.assertEqual(headers["oai-session-id"], session.oai_session_id)
@@ -213,6 +215,78 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
         self.assertEqual(json.loads(session.post.call_args_list[1].kwargs["data"]), {
             "code": "012345", "factor_type": "totp", "session_id": "enrollment",
         })
+
+    def test_inline_setup_high_entropy_and_shared_mfa_consumer_isolation(self):
+        fast_session = _session()
+        expected_high = {
+            "sec-ch-ua-full-version": fast_session.browser_profile["chrome_full_version"],
+            "sec-ch-ua-full-version-list": fast_session.browser_profile["sec_ch_ua_full_version_list"],
+            "sec-ch-ua-platform-version": fast_session.browser_profile["sec_ch_ua_platform_version"],
+            "sec-ch-ua-arch": fast_session.browser_profile["sec_ch_ua_arch"],
+            "sec-ch-ua-bitness": fast_session.browser_profile["sec_ch_ua_bitness"],
+            "sec-ch-ua-model": fast_session.browser_profile["sec_ch_ua_model"],
+        }
+        fast_session.post.side_effect = [
+            _response({"secret": "JBSWY3DPEHPK3PXP", "session_id": "enroll-fast"}),
+            _response({"success": True}),
+        ]
+        fast_session.get.return_value = _response({"mfa_enabled": True})
+        with patch.object(account_export, "human_delay"), \
+                patch.object(account_export.pyotp, "TOTP") as totp:
+            totp.return_value.now.return_value = "123456"
+            secret = account_export.setup_2fa_inline(
+                fast_session, "fast-token", include_high_entropy=True,
+            )
+        self.assertEqual(secret, "JBSWY3DPEHPK3PXP")
+        self.assertEqual([c.args[0] for c in fast_session.post.call_args_list], [
+            "https://chatgpt.com/backend-api/accounts/mfa/enroll",
+            "https://chatgpt.com/backend-api/accounts/mfa/user/activate_enrollment",
+        ])
+        self.assertEqual([c.args[0] for c in fast_session.get.call_args_list], [
+            "https://chatgpt.com/backend-api/accounts/mfa_info",
+        ])
+        for post_call in fast_session.post.call_args_list:
+            headers = CaseInsensitiveDict(post_call.kwargs["headers"])
+            self.assertEqual(headers["origin"], "https://chatgpt.com")
+            self.assertEqual(headers["content-type"], "application/json")
+            self.assertEqual({k: headers[k] for k in _HIGH_ENTROPY}, expected_high)
+            for omitted in ("originator", "chatgpt-account-id", "oai-did"):
+                self.assertNotIn(omitted, headers)
+            self.assertNotIn("source", json.loads(post_call.kwargs["data"]))
+        get_headers = CaseInsensitiveDict(fast_session.get.call_args.kwargs["headers"])
+        self.assertNotIn("content-type", get_headers)
+        self.assertNotIn("origin", get_headers)
+        self.assertEqual({k: get_headers[k] for k in _HIGH_ENTROPY}, expected_high)
+
+        standalone_session = _session()
+        standalone_session.get.side_effect = [
+            _response({"mfa_enabled": False}),
+            _response({"mfa_enabled": True}),
+        ]
+        standalone_session.post.side_effect = [
+            _response({"secret": "JBSWY3DPEHPK3PXP", "session_id": "enroll-standalone"}),
+            _response({"success": True}),
+        ]
+        with patch.object(account_export, "human_delay"), \
+                patch.object(account_export.pyotp, "TOTP") as totp:
+            totp.return_value.now.return_value = "654321"
+            secret = account_export.setup_2fa(
+                standalone_session,
+                "standalone@example.test",
+                access_token="existing-token",
+                try_existing_access_token=True,
+            )
+        self.assertEqual(secret, "JBSWY3DPEHPK3PXP")
+        for get_call in standalone_session.get.call_args_list:
+            headers = CaseInsensitiveDict(get_call.kwargs["headers"])
+            self.assertNotIn("content-type", headers)
+            self.assertNotIn("origin", headers)
+            self.assertFalse(_HIGH_ENTROPY.intersection(headers))
+        for post_call in standalone_session.post.call_args_list:
+            headers = CaseInsensitiveDict(post_call.kwargs["headers"])
+            self.assertEqual(headers["origin"], "https://chatgpt.com")
+            self.assertEqual(headers["content-type"], "application/json")
+            self.assertFalse(_HIGH_ENTROPY.intersection(headers))
 
 
 class CodexHeaderConsumerTests(unittest.TestCase):
@@ -300,3 +374,43 @@ class BootstrapCommerceHeaderConsumerTests(unittest.TestCase):
         self.assertNotIn("traceparent", headers)
         self.assertNotIn("openai-sentinel-token", headers)
         self.assertFalse(_HIGH_ENTROPY.intersection(headers))
+
+    def test_auth_page_does_not_leak_to_sentinel_nextauth_or_chatgpt_endpoints(self):
+        session = _session()
+        session.auth_page = "synthetic-ap-leak-check"
+        for headers in (
+            session.get_sentinel_headers(),
+            session.get_nextauth_headers("https://chatgpt.com/"),
+            session.get_nextauth_csrf_headers("https://chatgpt.com/"),
+            session.get_nextauth_signin_headers("https://chatgpt.com/"),
+            session.get_chatgpt_headers("https://chatgpt.com/"),
+            session.get_auth_navigate_headers("https://chatgpt.com/"),
+            session.get_chatgpt_navigate_headers("https://auth.openai.com/"),
+        ):
+            self.assertNotIn("openai-auth-page", CaseInsensitiveDict(headers))
+
+        session.get.return_value = _response({})
+        chatgpt_bootstrap.anonymous_bootstrap(session, strict=True)
+        for call in session.get.call_args_list:
+            self.assertNotIn("openai-auth-page", CaseInsensitiveDict(call.kwargs["headers"]))
+
+        plan_headers = CaseInsensitiveDict(chatgpt_plan._common_headers(
+            session, "synthetic-token", {"account_id": "synthetic-account"},
+        ))
+        self.assertNotIn("openai-auth-page", plan_headers)
+
+        session.post.return_value = _response({"secret": "SECRET", "session_id": "session-1"})
+        account_export._enroll_totp(session, "synthetic-token")
+        enroll_headers = CaseInsensitiveDict(session.post.call_args.kwargs["headers"])
+        self.assertNotIn("openai-auth-page", enroll_headers)
+
+        standalone_session = _session()
+        standalone_session.auth_page = ""
+        standalone_session.post.return_value = _response({})
+        codex_oauth._post_json(
+            standalone_session, "https://auth.openai.com/api/accounts/authorize/continue",
+            {"username": {"kind": "email", "value": "test@example.test"}},
+            "https://auth.openai.com/log-in",
+        )
+        codex_headers = CaseInsensitiveDict(standalone_session.post.call_args.kwargs["headers"])
+        self.assertNotIn("openai-auth-page", codex_headers)

@@ -5,6 +5,7 @@ import uuid
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from requests import HTTPError, Response
 from requests.cookies import RequestsCookieJar, create_cookie
 
 from config import browser as browser_config
@@ -84,8 +85,17 @@ class _ProtocolSession(BrowserSession):
             "sec-ch-ua-model": self.browser_profile["sec_ch_ua_model"],
         }
 
-    def get_chatgpt_headers(self, referer=""):
-        return {"referer": referer}
+    def get_chatgpt_headers(
+        self, referer="", *, include_high_entropy=False, content_type="application/json", origin=None,
+    ):
+        headers = {"referer": referer}
+        if content_type is not None:
+            headers["content-type"] = content_type
+        if origin is not None:
+            headers["origin"] = origin
+        if include_high_entropy:
+            headers.update(self._high_entropy_headers())
+        return headers
 
     def navigator_language(self):
         return "en-US"
@@ -771,13 +781,32 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         self.assertEqual(kwargs["headers"]["referer"], "https://auth.openai.com/")
         self.assertEqual(kwargs["headers"]["openai-sentinel-token"], "sentinel")
 
-    def test_probe_registration_state_fails_on_http_error(self):
+    def test_signup_probe_http_errors_preserve_response(self):
+        for status, headers in ((403, {"cf-mitigated": "challenge"}), (502, {})):
+            with self.subTest(status=status):
+                session = _ProtocolSession()
+                response = Response()
+                response.status_code = status
+                response.headers.update(headers)
+                with patch.object(openai_auth, "request_sentinel_token", return_value={"token": "proof"}), \
+                        patch.object(openai_auth, "build_sentinel_header", return_value=("sentinel", None)), \
+                        patch.object(session, "post", return_value=response):
+                    with self.assertRaises(HTTPError) as caught:
+                        openai_auth.probe_registration_state(session, "user@example.com")
+
+                self.assertIs(caught.exception.response, response)
+
+    def test_signup_probe_rejects_redirect_before_parsing(self):
         session = _ProtocolSession()
+        response = _Response(status_code=302)
         with patch.object(openai_auth, "request_sentinel_token", return_value={"token": "proof"}), \
                 patch.object(openai_auth, "build_sentinel_header", return_value=("sentinel", None)), \
-                patch.object(session, "post", return_value=_Response(status_code=403)):
-            with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
+                patch.object(session, "post", return_value=response), \
+                patch.object(response, "json") as parse:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 302"):
                 openai_auth.probe_registration_state(session, "user@example.com")
+
+        parse.assert_not_called()
 
     def test_registration_state_create_account_generic_is_new_password(self):
         session = self._state_session("https://auth.openai.com/create-account")
@@ -884,9 +913,8 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
                 )
 
         session = Session()
-        with self.assertRaises(openai_auth.PasswordRegistrationRejectedError) as ctx:
+        with self.assertRaisesRegex(openai_auth.PasswordRegistrationRejectedError, "registration_disallowed"):
             openai_auth.register_user(session, "a@b.c", "pw", "hdr", None)
-        self.assertEqual(ctx.exception.result["error"]["code"], "registration_disallowed")
 
     def test_register_user_invalid_state_is_not_registration_rejection(self):
         class Session(_ProtocolSession):
@@ -901,6 +929,34 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             openai_auth.register_user(session, "a@b.c", "pw", "hdr", None)
         self.assertNotIsInstance(ctx.exception, openai_auth.PasswordRegistrationRejectedError)
+
+    def test_register_user_requires_direct_successful_json_object(self):
+        payload = {"continue_url": "/api/accounts/email-otp/send?auth_page=test-next"}
+        invalid_json = _Response()
+        invalid_json.json = Mock(side_effect=ValueError("invalid JSON"))
+        cases = (
+            (_Response(status_code=201, payload=payload), "HTTP 201"),
+            (_Response(status_code=302, payload=payload), "HTTP 302"),
+            (invalid_json, "响应无法解析"),
+            (_Response(payload=[payload]), "响应结构无效"),
+            (_Response(payload={**payload, "success": False}), "业务失败"),
+            (_Response(payload={**payload, "error": {"code": "invalid_state"}}), "业务失败"),
+        )
+        for response, error in cases:
+            with self.subTest(error=error):
+                session = _ProtocolSession()
+                session.auth_page = "original"
+                with patch.object(session, "post", return_value=response) as post:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        openai_auth.register_user(session, "user@example.test", "pw", "hdr")
+                self.assertIs(post.call_args.kwargs["allow_redirects"], False)
+                self.assertEqual(session.auth_page, "original")
+
+        session = _ProtocolSession()
+        with patch.object(session, "post", return_value=_Response(payload=payload)):
+            result = openai_auth.register_user(session, "user@example.test", "pw", "hdr")
+        self.assertEqual(openai_auth.get_auth_step(result), "otp")
+        self.assertEqual(session.auth_page, "test-next")
 
     def test_request_login_otp_resend_posts_resend(self):
         session = _ProtocolSession()
@@ -1278,6 +1334,72 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
             len(sessions),
         )
 
+    def test_get_mfa_enabled_omits_content_type_and_origin_and_supports_high_entropy(self):
+        class RealHeaderSession(BrowserSession):
+            def __init__(self):
+                self.browser_profile = {
+                    "user_agent": "Test UA",
+                    "accept_language": "en-US,en;q=0.9",
+                    "navigator_language": "en-US",
+                    "send_client_hints": True,
+                    "sec_ch_ua": '"Chromium";v="152"',
+                    "sec_ch_ua_mobile": "?0",
+                    "sec_ch_ua_platform": '"macOS"',
+                    "chrome_full_version": "152.0.0.0",
+                    "sec_ch_ua_full_version_list": '"Chromium";v="152.0.0.0"',
+                    "sec_ch_ua_platform_version": '"15.0.0"',
+                    "sec_ch_ua_arch": '"arm"',
+                    "sec_ch_ua_bitness": '"64"',
+                    "sec_ch_ua_model": '""',
+                }
+                self.device_id = "device-placeholder"
+                self.client_build_number = "build-placeholder"
+                self.client_version = "version-placeholder"
+                self.oai_session_id = "session-placeholder"
+                self.datadog_origin = "rum"
+                self.datadog_trace_id = "1"
+                self.datadog_parent_id = "2"
+                self.captured = []
+
+            def get(self, url, *, headers, allow_redirects=True):
+                self.captured.append((url, dict(headers)))
+                return _Response(payload={"mfa_enabled": False})
+
+        session = RealHeaderSession()
+        self.assertFalse(openai_auth.get_mfa_enabled(session, "tok-default"))
+        self.assertTrue(
+            not openai_auth.get_mfa_enabled(session, "tok-fast", include_high_entropy=True)
+        )
+        high_entropy_keys = {
+            "sec-ch-ua-full-version", "sec-ch-ua-full-version-list",
+            "sec-ch-ua-platform-version", "sec-ch-ua-arch",
+            "sec-ch-ua-bitness", "sec-ch-ua-model",
+        }
+        default_headers = {k.lower(): v for k, v in session.captured[0][1].items()}
+        fast_headers = {k.lower(): v for k, v in session.captured[1][1].items()}
+        for headers in (default_headers, fast_headers):
+            self.assertNotIn("content-type", headers)
+            self.assertNotIn("origin", headers)
+            self.assertEqual(headers["referer"], "https://chatgpt.com/")
+        self.assertEqual(default_headers["authorization"], "Bearer tok-default")
+        self.assertEqual(fast_headers["authorization"], "Bearer tok-fast")
+        self.assertTrue(high_entropy_keys.isdisjoint(default_headers))
+        self.assertTrue(high_entropy_keys.issubset(fast_headers))
+
+        class LeakyHeaderStub(_ProtocolSession):
+            def get_chatgpt_headers(self, referer="", **_kwargs):
+                return {"referer": referer, "Content-Type": "application/json", "content-type": "application/json"}
+
+            def get(self, url, *, headers, allow_redirects=True):
+                self.gets.append((url, dict(headers), allow_redirects))
+                return _Response(payload={"mfa_enabled": True})
+
+        leaky = LeakyHeaderStub()
+        self.assertTrue(openai_auth.get_mfa_enabled(leaky, "tok-leaky"))
+        sent = {k.lower() for k in leaky.gets[0][1]}
+        self.assertNotIn("content-type", sent)
+        self.assertNotIn("origin", sent)
+
     def test_registration_follow_authorize_rebuilds_each_redirect_hop(self):
         class Session(_ProtocolSession):
             def get_auth_navigate_headers(self, referer="", user_initiated=True, **_kwargs):
@@ -1420,6 +1542,109 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         session.reset_circuit_breaker.assert_not_called()
         self.assertFalse(hasattr(session, "registration_authorize_state"))
 
+    def test_verify_login_password_and_totp_include_high_entropy_orthogonally(self):
+        class Session(_ProtocolSession):
+            get_auth_headers = BrowserSession.get_auth_headers
+            get_sentinel_headers = BrowserSession.get_sentinel_headers
+
+            def __init__(self):
+                super().__init__()
+                synthetic = self.browser_profile
+                self.browser_profile = browser_config.build_browser_environment()
+                self.browser_profile.update(synthetic)
+                self.browser_profile["chrome_full_version"] = "158.0.8127.37"
+                self.datadog_origin = "rum"
+
+        def fake_sdk(*, flow, device_id, **_kwargs):
+            ctx = Mock()
+            ctx.requirements.return_value = "proof"
+            ctx.solve.side_effect = lambda challenge: (
+                json.dumps({"flow": flow, "id": device_id, "c": challenge.get("token"), "p": "proof"}),
+                None,
+            )
+            cm = Mock()
+            cm.__enter__ = Mock(return_value=ctx)
+            cm.__exit__ = Mock(return_value=False)
+            return cm
+
+        high_entropy_keys = {
+            "sec-ch-ua-full-version",
+            "sec-ch-ua-full-version-list",
+            "sec-ch-ua-platform-version",
+            "sec-ch-ua-arch",
+            "sec-ch-ua-bitness",
+            "sec-ch-ua-model",
+        }
+        mfa_state = {"page": {"type": "mfa_challenge", "payload": {"factor_id": "f1"}}}
+
+        for include_he in (False, True):
+            with self.subTest(include_high_entropy=include_he):
+                session = Session()
+                with patch.object(openai_auth, "SentinelSDK", side_effect=fake_sdk), \
+                     patch.object(openai_auth, "_totp_code", return_value="123456"):
+                    openai_auth.verify_login_password(
+                        session, "pw",
+                        header_profile=HeaderProfile.STANDARD,
+                        include_high_entropy=include_he,
+                    )
+                    openai_auth.verify_login_totp(
+                        session, mfa_state, "JBSWY3DPEHPK3PXP",
+                        header_profile=HeaderProfile.STANDARD,
+                        include_high_entropy=include_he,
+                    )
+
+                sentinel_posts = [p for p in session.posts if p[0].endswith("/sentinel/req")]
+                business_posts = [p for p in session.posts if not p[0].endswith("/sentinel/req")]
+                self.assertEqual(len(sentinel_posts), 2)
+                self.assertEqual(
+                    [p[0].split("/api/accounts/", 1)[-1] for p in business_posts],
+                    ["password/verify", "mfa/issue_challenge", "mfa/verify"],
+                )
+                for _url, raw_headers, _data, _redirects in sentinel_posts:
+                    headers = {k.lower(): v for k, v in raw_headers.items()}
+                    self.assertEqual(headers.get("priority"), "u=1, i")
+                    self.assertTrue(high_entropy_keys.isdisjoint(headers))
+                for _url, raw_headers, _data, _redirects in business_posts:
+                    headers = {k.lower(): v for k, v in raw_headers.items()}
+                    self.assertEqual(headers.get("priority"), "u=1, i")
+                    if include_he:
+                        self.assertTrue(high_entropy_keys.issubset(headers))
+                    else:
+                        self.assertTrue(high_entropy_keys.isdisjoint(headers))
+
+        for bad_profile_patch in (
+            {"send_client_hints": False},
+            {"sec_ch_ua_platform_version": "   "},
+        ):
+            with self.subTest(bad_profile=bad_profile_patch):
+                bad_session = Session()
+                bad_session.browser_profile.update(bad_profile_patch)
+                with patch.object(openai_auth, "SentinelSDK", side_effect=fake_sdk), \
+                     patch.object(openai_auth, "_totp_code", return_value="123456"):
+                    with self.assertRaises(ValueError):
+                        openai_auth.verify_login_password(bad_session, "pw", include_high_entropy=True)
+                    with self.assertRaises(ValueError):
+                        openai_auth.verify_login_totp(
+                            bad_session, mfa_state, "JBSWY3DPEHPK3PXP", include_high_entropy=True,
+                        )
+                self.assertFalse(
+                    any(not p[0].endswith("/sentinel/req") for p in bad_session.posts),
+                )
+
+        class MinimalStubSession(_ProtocolSession):
+            def get_auth_headers(self, referer="", accept="application/json", header_profile=HeaderProfile.STANDARD):
+                return {"referer": referer, "accept": accept}
+
+        minimal = MinimalStubSession()
+        with patch.object(
+            openai_auth,
+            "request_sentinel_token",
+            side_effect=lambda cur_sess, cur_flow, **_kw: self._solved_response(cur_sess, cur_flow),
+        ), patch.object(openai_auth, "_totp_code", return_value="123456"):
+            openai_auth.verify_login_password(minimal, "pw")
+            openai_auth.verify_login_totp(minimal, mfa_state, "JBSWY3DPEHPK3PXP")
+        self.assertEqual(len(minimal.posts), 3)
+
 
 def _encode_jwt_part(payload: dict) -> str:
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -1535,6 +1760,361 @@ class WorkspaceHelperTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
             openai_auth.select_workspace_continue_url(session, "ws-456")
+
+
+class ClientAuthSessionDumpAndAuthPageTests(unittest.TestCase):
+    def _real_stub_session(self):
+        session = BrowserSession.__new__(BrowserSession)
+        session.device_id = "device-dump"
+        session.document_navigation_id = "doc-init"
+        session.auth_page = ""
+        session.datadog_origin = "rum"
+        session.datadog_trace_id = "11"
+        session.datadog_parent_id = "22"
+        session.oai_session_id = "oai-session"
+        session.browser_profile = {
+            "user_agent": "Synthetic Chrome/158.0.0.0",
+            "accept_language": "zh-CN,zh;q=0.9",
+            "navigator_language": "zh-CN",
+            "send_client_hints": True,
+            "sec_ch_ua": '"Chromium";v="158", "Google Chrome";v="158"',
+            "sec_ch_ua_mobile": "?0",
+            "sec_ch_ua_platform": '"Windows"',
+            "chrome_full_version": '"158.0.0.0"',
+            "sec_ch_ua_full_version_list": '"Chromium";v="158.0.0.0", "Google Chrome";v="158.0.0.0"',
+            "sec_ch_ua_platform_version": '"19.0.0"',
+            "sec_ch_ua_arch": '"x86"',
+            "sec_ch_ua_bitness": '"64"',
+            "sec_ch_ua_model": '""',
+        }
+        session.gets = []
+        session.posts = []
+        return session
+
+    def test_fetch_client_auth_session_dump_headers_and_error_paths(self):
+        session = self._real_stub_session()
+        session.auth_page = "synthetic-ap-1"
+        expected_dump = {
+            "client_auth_session": {
+                "email_verification_mode": "passwordless_signup",
+                "signup_mode": "email_signup",
+                "passwordless_signup_from_default_redirect": True,
+            },
+            "session_id": "sess-1",
+        }
+        session.get = lambda url, *, headers, allow_redirects=True: (
+            session.gets.append((url, dict(headers), allow_redirects))
+            or _Response(status_code=200, url=url, payload=expected_dump)
+        )
+
+        result = openai_auth.fetch_client_auth_session_dump(session, include_high_entropy=True)
+        self.assertEqual(result, expected_dump)
+        self.assertEqual(len(session.gets), 1)
+        url, headers, allow_redirects = session.gets[0]
+        self.assertEqual(url, "https://auth.openai.com/api/accounts/client_auth_session_dump")
+        self.assertFalse(allow_redirects)
+        low = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(low["accept"], "*/*")
+        self.assertEqual(low["referer"], "https://auth.openai.com/")
+        self.assertEqual(low["priority"], "u=1, i")
+        self.assertEqual(low["openai-auth-page"], "synthetic-ap-1")
+        self.assertIn("sec-ch-ua-full-version", low)
+        for absent in (
+            "content-type", "origin", "x-access-flow-invocation-id",
+            "x-openai-document-navigation-id", "traceparent", "tracestate", "x-datadog-trace-id",
+        ):
+            self.assertNotIn(absent, low)
+
+        session.get = lambda url, *, headers, allow_redirects=True: _Response(
+            status_code=403, url=url, payload={"error": {"code": "account_deactivated"}},
+        )
+        with self.assertRaises(openai_auth.AccountUnusableError):
+            openai_auth.fetch_client_auth_session_dump(session)
+
+        bad_json_resp = SimpleNamespace(
+            status_code=200, url="https://auth.openai.com/api/accounts/client_auth_session_dump",
+            headers={}, text="<html>blocked</html>",
+            json=lambda: (_ for _ in ()).throw(ValueError("not json")),
+            raise_for_status=lambda: None,
+        )
+        session.get = lambda url, *, headers, allow_redirects=True: bad_json_resp
+        with self.assertRaisesRegex(RuntimeError, "无法解析"):
+            openai_auth.fetch_client_auth_session_dump(session)
+
+    def test_dump_rejects_success_like_status_before_reading_classification_json(self):
+        session = self._real_stub_session()
+        session.auth_page = "initial"
+        for status in (201, 302):
+            with self.subTest(status=status):
+                response = _Response(status_code=status, payload={
+                    "client_auth_session": {"email_verification_mode": "passwordless_signup"},
+                    "continue_url": "/email-verification?auth_page=ignored",
+                })
+                session.get = lambda *_args, **_kwargs: response
+                with patch.object(response, "json", wraps=response.json) as read_json:
+                    with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                        openai_auth.fetch_client_auth_session_dump(session)
+                    read_json.assert_not_called()
+                self.assertEqual(session.auth_page, "initial")
+
+
+    def test_classify_email_verification_session_dump_branches(self):
+        blank = openai_auth.classify_email_verification_session_dump({
+            "client_auth_session": {
+                "email_verification_mode": "passwordless_signup",
+                "signup_mode": "email_signup",
+                "passwordless_signup_from_default_redirect": True,
+            },
+        }, fallback_url="https://auth.openai.com/email-verification?auth_page=ap1")
+        self.assertEqual(blank["kind"], "new_password")
+        self.assertEqual(blank["step"], "password")
+        self.assertEqual(blank["classification_source"], "client_auth_session_dump")
+        self.assertFalse(blank["otp_delivery_required"])
+        self.assertEqual(blank["login_method_types"], [])
+
+        existing_pw = openai_auth.classify_email_verification_session_dump({
+            "client_auth_session": {
+                "email_verification_mode": "passwordless_login",
+                "passwordless_email_otp_send_pending": True,
+                "login_methods": [{"type": "passwordless_otp"}, {"type": "password"}],
+            },
+        }, fallback_url="https://auth.openai.com/email-verification?auth_page=ap1")
+        self.assertEqual(existing_pw["kind"], "existing")
+        self.assertEqual(existing_pw["step"], "otp")
+        self.assertEqual(existing_pw["classification_source"], "client_auth_session_dump")
+        self.assertTrue(existing_pw["otp_delivery_required"])
+        self.assertTrue(existing_pw["passwordless_email_otp_send_pending"])
+        self.assertEqual(existing_pw["login_method_types"], ["passwordless_otp", "password"])
+
+        existing_otp_only = openai_auth.classify_email_verification_session_dump({
+            "client_auth_session": {
+                "email_verification_mode": "passwordless_login",
+                "passwordless_email_otp_send_pending": False,
+                "login_methods": [{"type": "passwordless_otp"}],
+            },
+        })
+        self.assertEqual(existing_otp_only["kind"], "existing")
+        self.assertFalse(existing_otp_only["otp_delivery_required"])
+        self.assertEqual(existing_otp_only["login_method_types"], ["passwordless_otp"])
+
+        for bad_dump in (
+            {},
+            {"client_auth_session": {}},
+            {"client_auth_session": {"email_verification_mode": "unknown_mode"}},
+            {"client_auth_session": {
+                "email_verification_mode": "passwordless_signup",
+                "login_methods": [{"type": "password"}],
+            }},
+        ):
+            with self.subTest(bad_dump=bad_dump):
+                with self.assertRaises(RuntimeError):
+                    openai_auth.classify_email_verification_session_dump(bad_dump)
+
+        session = self._real_stub_session()
+        sync_state = openai_auth.get_registration_state(session, "https://auth.openai.com/email-verification")
+        self.assertEqual(sync_state["kind"], "new_password")
+        self.assertEqual(session.gets, [])
+        self.assertTrue(callable(openai_auth.navigate_create_account_password))
+
+    def test_send_passwordless_otp_contract_and_auth_page_sync(self):
+        session = self._real_stub_session()
+        session.auth_page = "ap1"
+        session.post = lambda url, *, headers, data=None, allow_redirects=False: (
+            session.posts.append((url, dict(headers), data, allow_redirects))
+            or _Response(payload={
+                "continue_url": "https://auth.openai.com/email-verification?auth_page=ap2",
+                "page": {"type": "email_otp_verification"},
+            })
+        )
+        seen_sentinel_calls = []
+
+        def fake_sentinel(cur_sess, flow, *, header_profile=HeaderProfile.STANDARD):
+            seen_sentinel_calls.append(("req", flow))
+            return {"token": "tok-continue", "so": {"required": True}}
+
+        def fake_build(cur_sess, resp, flow, *, consume_so=True):
+            seen_sentinel_calls.append(("build", flow, consume_so))
+            return "sentinel-main", "sentinel-so"
+
+        with patch.object(openai_auth, "request_sentinel_token", side_effect=fake_sentinel), \
+             patch.object(openai_auth, "build_sentinel_header", side_effect=fake_build):
+            result = openai_auth.send_passwordless_otp(session, include_high_entropy=True)
+
+        self.assertEqual(seen_sentinel_calls, [
+            ("req", "authorize_continue"),
+            ("build", "authorize_continue", False),
+        ])
+        self.assertEqual(len(session.posts), 1)
+        url, headers, _data, allow_redirects = session.posts[0]
+        self.assertEqual(url, "https://auth.openai.com/api/accounts/passwordless/send-otp")
+        self.assertFalse(allow_redirects)
+        low = {k.lower(): v for k, v in headers.items()}
+        self.assertEqual(low["accept"], "*/*")
+        self.assertEqual(low["origin"], "https://auth.openai.com")
+        self.assertEqual(low["referer"], "https://auth.openai.com/")
+        self.assertEqual(low["priority"], "u=1, i")
+        self.assertEqual(low["openai-sentinel-token"], "sentinel-main")
+        self.assertNotIn("openai-sentinel-so-token", low)
+        self.assertNotIn("content-type", low)
+        self.assertEqual(low["openai-auth-page"], "ap1")
+        self.assertIn("sec-ch-ua-full-version", low)
+        self.assertIn("x-access-flow-invocation-id", low)
+        self.assertIn("x-openai-document-navigation-id", low)
+        self.assertEqual(session.auth_page, "ap2")
+        self.assertEqual(result["page"]["type"], "email_otp_verification")
+
+    def test_auth_page_propagates_across_registration_hops_and_never_logs_plaintext(self):
+        session = self._real_stub_session()
+        session.auth_page = "stale-previous-ap"
+        hop1_url = "https://auth.openai.com/oauth/authorize?state=test"
+        hop2_url = "https://auth.openai.com/email-verification?auth_page=secret-ap-1"
+        otp_send_final = "https://auth.openai.com/email-verification?auth_page=secret-ap-2"
+
+        def get_handler(url, *, headers, allow_redirects=True):
+            session.gets.append((url, dict(headers), allow_redirects))
+            if url == hop1_url:
+                resp = _Response(status_code=302, url=url)
+                resp.headers = {"location": hop2_url}
+                return resp
+            if url == hop2_url:
+                return _Response(status_code=200, url=hop2_url, text="<html></html>")
+            if url.endswith("/api/accounts/email-otp/send"):
+                return _Response(status_code=200, url=otp_send_final, text="<html></html>")
+            if url.endswith("/api/accounts/client_auth_session_dump"):
+                return _Response(status_code=200, url=url, payload={
+                    "client_auth_session": {"email_verification_mode": "passwordless_signup"},
+                })
+            raise AssertionError(f"unexpected GET: {url}")
+
+        def post_handler(url, *, headers, data=None, allow_redirects=False):
+            session.posts.append((url, dict(headers), data, allow_redirects))
+            if url.endswith("/user/register"):
+                return _Response(payload={"continue_url": "/api/accounts/email-otp/send", "page": {"type": "email_otp_send"}})
+            if url.endswith("/email-otp/validate"):
+                return _Response(payload={
+                    "continue_url": "https://auth.openai.com/about-you?auth_page=secret-ap-3",
+                    "page": {"type": "about_you"},
+                })
+            if url.endswith("/create_account"):
+                return _Response(payload={"continue_url": "https://chatgpt.com/api/auth/callback/openai"})
+            raise AssertionError(f"unexpected POST: {url}")
+
+        session.get = get_handler
+        session.post = post_handler
+
+        with self.assertLogs("core.openai.auth.openai_auth", level="INFO") as captured_logs:
+            landing = openai_auth.follow_authorize(session, hop1_url, user_initiated=False)
+            self.assertEqual(landing, hop2_url)
+            self.assertEqual(session.auth_page, "secret-ap-1")
+
+            openai_auth.fetch_client_auth_session_dump(session, include_high_entropy=True)
+            openai_auth.register_user(session, "user@example.com", "pw", "sent-reg", include_high_entropy=True)
+            # continue_url="/api/accounts/email-otp/send" 无 auth_page 时，不清空当前 secret-ap-1。
+            self.assertEqual(session.auth_page, "secret-ap-1")
+
+            openai_auth.navigate_email_otp_send(session, "/api/accounts/email-otp/send", include_high_entropy=True)
+            self.assertEqual(session.auth_page, "secret-ap-2")
+
+            openai_auth.validate_email_otp(session, "123456", "sent-otp", include_high_entropy=True)
+            self.assertEqual(session.auth_page, "secret-ap-3")
+
+            openai_auth.create_account(session, "Test User", "1995-01-01", "sent-create", include_high_entropy=True)
+            self.assertEqual(session.auth_page, "secret-ap-3")
+
+        log_text = "\n".join(captured_logs.output)
+        for secret_ap in ("stale-previous-ap", "secret-ap-1", "secret-ap-2", "secret-ap-3"):
+            self.assertNotIn(secret_ap, log_text)
+
+        self.assertNotIn("openai-auth-page", {k.lower(): v for k, v in session.gets[0][1].items()})
+        self.assertNotIn("openai-auth-page", {k.lower(): v for k, v in session.gets[1][1].items()})
+        self.assertEqual(session.gets[2][1]["openai-auth-page"], "secret-ap-1")
+        self.assertNotIn("openai-auth-page", {k.lower(): v for k, v in session.gets[3][1].items()})
+        self.assertEqual([item[1]["openai-auth-page"] for item in session.posts], [
+            "secret-ap-1", "secret-ap-2", "secret-ap-3",
+        ])
+
+    def test_auth_page_propagates_through_password_verify_and_auth_mfa(self):
+        session = self._real_stub_session()
+        session.auth_page = "login-ap-2"
+
+        def post_handler(url, *, headers, data=None, allow_redirects=False):
+            session.posts.append((url, dict(headers), data, allow_redirects))
+            if url.endswith("/password/verify"):
+                return _Response(payload={
+                    "page": {"type": "mfa_challenge", "payload": {"factor_id": "fac-1"}},
+                    "continue_url": "https://auth.openai.com/mfa-challenge/fac-1?auth_page=login-ap-3",
+                })
+            if url.endswith("/mfa/issue_challenge"):
+                return _Response(payload={})
+            if url.endswith("/mfa/verify"):
+                return _Response(payload={"continue_url": "https://chatgpt.com/api/auth/callback/openai"})
+            raise AssertionError(f"unexpected POST: {url}")
+
+        session.post = post_handler
+        with patch.object(openai_auth, "request_sentinel_token", side_effect=lambda cur_s, flow, **_kw: self._sentinel(flow)), \
+             patch.object(openai_auth, "build_sentinel_header", return_value=("sent-hdr", None)), \
+             patch.object(openai_auth, "_totp_code", return_value="123456"):
+            mfa_state = openai_auth.verify_login_password(session, "pw", include_high_entropy=True)
+            self.assertEqual(session.auth_page, "login-ap-3")
+            openai_auth.verify_login_totp(session, mfa_state, "JBSWY3DPEHPK3PXP", include_high_entropy=True)
+
+        self.assertEqual([item[0].split("/api/accounts/", 1)[-1] for item in session.posts], [
+            "password/verify", "mfa/issue_challenge", "mfa/verify",
+        ])
+        self.assertEqual([item[1]["openai-auth-page"] for item in session.posts], [
+            "login-ap-2", "login-ap-3", "login-ap-3",
+        ])
+
+    def test_auth_page_propagates_across_otp_resend_probe_and_workspace_select(self):
+        session = self._real_stub_session()
+        session.auth_page = "ap-start"
+
+        def post_handler(url, *, headers, data=None, allow_redirects=False):
+            session.posts.append((url, dict(headers), data, allow_redirects))
+            if url.endswith("/authorize/continue"):
+                return _Response(payload={
+                    "page": {"type": "email_otp_verification", "payload": {"email_verification_mode": "passwordless_login"}},
+                    "continue_url": "https://auth.openai.com/email-verification?auth_page=ap-probe",
+                })
+            if url.endswith("/email-otp/resend"):
+                return _Response(payload={})
+            if url.endswith("/workspace/select"):
+                return _Response(payload={"continue_url": "/authorize/continue?auth_page=ap-ws"})
+            raise AssertionError(f"unexpected POST: {url}")
+
+        def get_handler(url, *, headers, allow_redirects=True):
+            session.gets.append((url, dict(headers), allow_redirects))
+            return _Response(url="https://auth.openai.com/email-verification?auth_page=ap-send")
+
+        session.post = post_handler
+        session.get = get_handler
+
+        with patch.object(openai_auth, "request_sentinel_token", side_effect=lambda s, flow, **_kw: self._sentinel(flow)), \
+             patch.object(openai_auth, "build_sentinel_header", return_value=("sent-hdr", None)):
+            openai_auth.probe_registration_state(session, "user@example.com", include_high_entropy=True)
+            self.assertEqual(session.auth_page, "ap-probe")
+
+            openai_auth.send_email_otp(session, include_high_entropy=True)
+            self.assertEqual(session.auth_page, "ap-send")
+
+            openai_auth._login_otp_follow_send(
+                session, "https://auth.openai.com/api/accounts/email-otp/send?auth_page=ap-follow",
+                include_high_entropy=True,
+            )
+            self.assertEqual(session.auth_page, "ap-send")
+
+            openai_auth._login_otp_resend(session, include_high_entropy=True)
+            next_ws = openai_auth.select_workspace_continue_url(session, "ws-1", include_high_entropy=True)
+            self.assertIn("auth_page=ap-ws", next_ws)
+            self.assertEqual(session.auth_page, "ap-ws")
+
+        self.assertEqual([item[1]["openai-auth-page"] for item in session.posts], [
+            "ap-start", "ap-send", "ap-send",
+        ])
+
+    @staticmethod
+    def _sentinel(flow):
+        return {"token": f"tok-{flow}", "so": {"required": False}}
 
 
 if __name__ == "__main__":

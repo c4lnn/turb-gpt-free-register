@@ -159,7 +159,7 @@ class EmailPoolProviderStatusTests(unittest.TestCase):
         address = "retry-source@example.com"
         self._import_and_claim_outlook(address, job_id=50)
         registration_service._release_unconsumed_job_email(
-            address, "create failed", reusable=False, job_id=50,
+            address, "create failed", reusable=False,
         )
         self.assertEqual(db.get_outlook_by_email(address)["status"], "failed")
 
@@ -566,6 +566,27 @@ class EmailPoolProviderStatusTests(unittest.TestCase):
                 row = db.get_outlook_by_email(email)
                 self.assertEqual(row["status"], "available", "第 %d 次" % round_no)
                 self.assertEqual(row["network_release_count"], round_no)
+
+    def test_stop_releases_only_current_owner_and_keeps_previous_count(self):
+        email = "stopped@example.com"
+        self._claim_outlook(email, job_id=220)
+        self.assertTrue(db.settle_failed_registration_email(email, reusable=True))
+        self._claim_again(email, lambda: db.claim_next_outlook(job_id=221))
+        job = db.create_job(email_source="outlook", email=email)
+        self.assertNotEqual(job["id"], 221)
+        self.assertFalse(db.release_stopped_registration_email(email, job_id=job["id"]))
+        self.assertEqual(db.get_outlook_by_email(email)["registration_job_id"], 221)
+        self.assertTrue(db.release_stopped_registration_email(email, job_id=221))
+        self.assertFalse(db.release_stopped_registration_email(email, job_id=221))
+        row = db.get_outlook_by_email(email)
+        self.assertEqual((row["status"], row["network_release_count"]), ("available", 1))
+
+    def test_cancel_pending_registration_releases_preclaimed_email(self):
+        email = "queued-stop@example.com"
+        job = db.create_job(email_source="outlook", email=email)
+        self._claim_outlook(email, job_id=job["id"])
+        self.assertEqual(registration_service.request_stop_job(job["id"])["state"], "cancelled")
+        self.assertEqual(db.get_outlook_by_email(email)["status"], "available")
 
     def test_not_reusable_does_not_change_network_release_count(self):
         email = "mixed@example.com"

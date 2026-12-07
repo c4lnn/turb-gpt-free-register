@@ -189,7 +189,9 @@ def _compact_account_for_list(row: dict) -> dict:
         "id": row.get("id"),
         "email": row.get("email"),
         "has_access_token": bool(str(row.get("access_token") or "").strip()),
-        "totp_enabled": bool(row.get("totp_secret")),
+        "totp_enabled": bool(str(row.get("totp_secret") or "").strip()),
+        "password_version": row.get("password_version"),
+        "totp_version": row.get("totp_version"),
     }
     out.update(_safe_twofa_summary(row))
 
@@ -360,6 +362,23 @@ def _no_store_json(payload: dict, status: int = 200):
     response.headers["Pragma"] = "no-cache"
     return response
 
+def _write_account_credential(acc_id: int, write, field: str, label: str):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "请求体必须是 JSON 对象"}), 400
+    version = {"expected_version": data["expected_version"]} if "expected_version" in data else {}
+    try:
+        result = write(acc_id, data.get(field), mode=data.get("mode"), **version)
+    except ValueError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    if result["ok"]:
+        return jsonify({**result, "id": acc_id})
+    if result["reason"] == "busy":
+        return jsonify({"ok": False, "error": "该账号正在设置 2FA，请等待完成后重试"}), 409
+    if result["reason"] == "conflict":
+        return jsonify({"ok": False, "error": f"{label}状态已变化，请重新打开编辑"}), 409
+    return jsonify({"ok": False, "error": "账号不存在"}), 404
+
 
 def _compact_job_for_list(row: dict) -> dict:
     """注册任务列表轻量对象：只返回表格展示和按钮判断需要的字段。"""
@@ -447,6 +466,14 @@ def create_app(auth_code: str | None = None) -> Flask:
 
     init_auth(app, auth_code=auth_code)
     register_auth_routes(app)
+
+    @app.after_request
+    def prevent_credential_write_response_caching(response):
+        if request.endpoint in {"api_account_password", "api_account_totp_secret_manual"}:
+            response.headers["Cache-Control"] = "no-store, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
     db.validate_runtime_storage()
     recovered_registration_jobs = db.recover_interrupted_registration_jobs()
     if recovered_registration_jobs:
@@ -909,54 +936,12 @@ def create_app(auth_code: str | None = None) -> Flask:
     @app.post("/api/accounts/<int:acc_id>/password")
     def api_account_password(acc_id: int):
         """手动添加或覆盖单个完整账号的本地 ChatGPT 登录密码。"""
-        raw_json = request.get_json(silent=True)
-        data = {} if raw_json is None else raw_json
-        if not isinstance(data, dict):
-            return _no_store_json({"ok": False, "error": "请求体必须是 JSON 对象"}, 400)
-        raw_password = data.get("password")
-        if not isinstance(raw_password, str):
-            return _no_store_json({"ok": False, "error": "密码不能为空"}, 400)
-        password = raw_password.strip()
-        if not password:
-            return _no_store_json({"ok": False, "error": "密码不能为空"}, 400)
-        try:
-            updated = db.update_account_password(acc_id=acc_id, password=password)
-        except ValueError as exc:
-            return _no_store_json({"ok": False, "error": str(exc)}, 400)
-        if not updated:
-            return _no_store_json({"ok": False, "error": "账号不存在"}, 404)
-        return _no_store_json({"ok": True, "updated": True, "id": acc_id})
+        return _write_account_credential(acc_id, db.update_account_password, "password", "密码")
 
     @app.post("/api/accounts/<int:acc_id>/totp-secret")
     def api_account_totp_secret_manual(acc_id: int):
         """手动添加或覆盖单个完整账号的本地 2FA/TOTP 密钥。"""
-        raw_json = request.get_json(silent=True)
-        data = {} if raw_json is None else raw_json
-        if not isinstance(data, dict):
-            return _no_store_json({"ok": False, "error": "请求体必须是 JSON 对象"}, 400)
-        raw_secret = data.get("totp_secret")
-        if not isinstance(raw_secret, str):
-            return _no_store_json({"ok": False, "error": "2FA 密钥不能为空"}, 400)
-        try:
-            from core.openai.account import twofa_service
-            if twofa_service.is_running(acc_id):
-                return _no_store_json({"ok": False, "error": "该账号正在设置 2FA，请等待完成后重试"}, 409)
-        except Exception:
-            pass
-        try:
-            result = db.set_account_totp_secret_manual(acc_id=acc_id, totp_secret=raw_secret)
-        except ValueError as exc:
-            return _no_store_json({"ok": False, "error": str(exc)}, 400)
-        if not result.get("ok"):
-            if result.get("reason") == "busy":
-                return _no_store_json({"ok": False, "error": "该账号正在设置 2FA，请等待完成后重试"}, 409)
-            return _no_store_json({"ok": False, "error": "账号不存在"}, 404)
-        return _no_store_json({
-            "ok": True,
-            "updated": bool(result.get("updated")),
-            "unchanged": bool(result.get("unchanged")),
-            "id": acc_id,
-        })
+        return _write_account_credential(acc_id, db.set_account_totp_secret_manual, "totp_secret", "2FA 密钥")
 
     @app.post("/api/accounts/note-bulk")
     def api_accounts_note_bulk():

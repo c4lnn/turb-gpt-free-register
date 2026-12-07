@@ -117,7 +117,7 @@ def _append_log(email: str, line: str, *, clear: bool = False) -> None:
 
 def _run_twofa(
     *, account_id: int, email: str, access_token: str, proxy: str | None,
-    trigger: str,
+    trigger: str, claim_id: str,
 ) -> dict:
     global _OUTSTANDING
     fh: logging.FileHandler | None = None
@@ -127,10 +127,10 @@ def _run_twofa(
     thread_name = threading.current_thread().name
     try:
         with _LOCK:
-            while len(_RUNNING) >= _WORKERS:
+            while len(_RUNNING) >= _WORKERS or account_id in _RUNNING:
                 _LOCK.wait()
             _RUNNING.add(int(account_id))
-        if not db.mark_account_totp_setup_running(account_id):
+        if not db.mark_account_totp_setup_running(account_id, claim_id=claim_id):
             return {"ok": False, "status": "failed", "error": "账号已删除或 2FA 状态已被重置"}
         log_file = log_path(email)
         log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -160,7 +160,8 @@ def _run_twofa(
                 raise RuntimeError("账号不存在，无法持久化 2FA 慢路径新 access token")
 
         def recover_existing_secret() -> str:
-            return db.promote_pending_totp_secret(email)
+            saved = db.get_account_credentials(email)
+            return saved.get("pending_tfa_secret") or saved.get("totp_secret") or ""
 
         secret = setup_2fa(
             session,
@@ -172,24 +173,25 @@ def _run_twofa(
             skip_if_mfa_enabled=True,
             on_already_enabled=recover_existing_secret,
         )
-        db.update_account_totp_secret(
+        if not db.update_account_totp_secret(
             account_id,
             {"ok": True, "status": "success", "totp_secret": secret, "message": "2FA 设置完成"},
-        )
-        _append_log(email, f"[2FA] 完成：secret={secret}")
-        logger.info("[2FA] 完成：email=%s secret=%s", email, secret)
-        return {"ok": True, "status": "success", "totp_secret": secret, "message": "2FA 设置完成"}
+            claim_id=claim_id,
+        ):
+            return {"ok": False, "status": "failed", "error": "账号已删除或 2FA 状态已被重置"}
+        logger.info("[2FA] 完成：email=%s", email)
+        return {"ok": True, "status": "success", "message": "2FA 设置完成"}
     except Exception as exc:
-        result = {"ok": False, "status": "failed", "error": f"{type(exc).__name__}: {str(exc)[:500]}"}
+        result = {"ok": False, "status": "failed", "error": f"2FA 设置失败（{type(exc).__name__}）"}
         try:
-            db.update_account_totp_secret(account_id, result)
-        except Exception:
-            logger.exception("[2FA] 写回失败状态失败: account_id=%s", account_id)
+            db.update_account_totp_secret(account_id, result, claim_id=claim_id)
+        except Exception as write_exc:
+            logger.error("[2FA] 写回失败状态失败: account_id=%s type=%s", account_id, type(write_exc).__name__)
         try:
             _append_log(email, f"[2FA] 失败：{result['error']}")
         except Exception:
             pass
-        logger.exception("[2FA] 后台异常: %s", email)
+        logger.warning("[2FA] 后台异常：email=%s type=%s", email, type(exc).__name__)
         return result
     finally:
         if session is not None:
@@ -248,12 +250,13 @@ def enqueue_account_totp_setup(
         if _OUTSTANDING >= _QUEUE_LIMIT:
             return {"accepted": False, "busy": False, "queue_full": True, "error": "2FA 队列已满，请稍后重试"}
         _OUTSTANDING += 1
-    if not db.claim_account_totp_setup(acc_id=account_id, trigger=trigger):
-        _release_outstanding()
-        return {"accepted": False, "busy": True, "error": "该账号正在设置 2FA"}
-
-    _append_log(email, f"[2FA] 已入队 account_id={account_id} trigger={trigger}", clear=True)
+    claim_id = None
+    submitted = False
     try:
+        claim_id = db.claim_account_totp_setup(acc_id=account_id, trigger=trigger)
+        if claim_id is None:
+            return {"accepted": False, "busy": True, "error": "该账号状态已变化或正在设置 2FA"}
+        _append_log(email, f"[2FA] 已入队 account_id={account_id} trigger={trigger}", clear=True)
         future = _EXECUTOR.submit(
             _run_twofa,
             account_id=account_id,
@@ -261,9 +264,17 @@ def enqueue_account_totp_setup(
             access_token=access_token,
             proxy=proxy,
             trigger=str(trigger or "manual"),
+            claim_id=claim_id,
         )
-        return {"accepted": True, "busy": False, "future": future, "log_path": str(log_path(email))}
+        submitted = True
     except Exception as exc:
-        _release_outstanding()
-        db.update_account_totp_secret(account_id, {"ok": False, "status": "failed", "error": f"{type(exc).__name__}: {exc}"})
-        return {"accepted": False, "busy": False, "error": f"{type(exc).__name__}: {exc}"}
+        error = f"2FA 任务入队失败（{type(exc).__name__}）"
+        if claim_id is not None:
+            db.update_account_totp_secret(
+                account_id, {"ok": False, "status": "failed", "error": error}, claim_id=claim_id,
+            )
+        return {"accepted": False, "busy": False, "error": error}
+    finally:
+        if not submitted:
+            _release_outstanding()
+    return {"accepted": True, "busy": False, "future": future, "log_path": str(log_path(email))}

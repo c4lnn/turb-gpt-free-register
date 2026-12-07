@@ -14,11 +14,12 @@ import { Field, FieldError, FieldLabel } from '@/components/ui/field'
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { toast } from '@/components/ui/toast'
-import { api } from '@/lib/api'
+import { ApiError, api } from '@/lib/api'
 
 type Capabilities = { can_start?: boolean; is_checking?: boolean; is_running?: boolean; can_retry?: boolean; can_stop?: boolean }
 type Account = {
   id: number; email: string; user_name?: string; email_source?: string; note?: string; created_at?: string; password?: string
+  password_version?: string | null; totp_version?: string | null
   has_access_token?: boolean; totp_enabled?: boolean; twofa_status?: string; twofa_stage?: string; twofa_error_code?: string
   totp_setup_status?: string; totp_setup_message?: string; totp_setup_error?: string
   codex_auth_status?: string; codex_operation_status?: string; codex_error?: string; codex_capabilities?: Capabilities
@@ -141,16 +142,17 @@ export default function AccountsPage() {
   const [command, setCommand] = useState<Command | null>(null)
   const [noteTarget, setNoteTarget] = useState<{ ids: number[]; single: boolean; email?: string } | null>(null)
   const [note, setNote] = useState('')
-  const [passwordTarget, setPasswordTarget] = useState<{ id: number; email: string; hasPassword: boolean; currentPassword?: string } | null>(null)
+  const [passwordTarget, setPasswordTarget] = useState<{ id: number; email: string; hasPassword: boolean; currentPassword?: string; version?: string | null } | null>(null)
   const [passwordInput, setPasswordInput] = useState('')
   const [passwordError, setPasswordError] = useState('')
-  const [passwordConfirm, setPasswordConfirm] = useState<{ id: number; email: string; password: string } | null>(null)
+  const [passwordConfirm, setPasswordConfirm] = useState<{ id: number; email: string; password: string; version: string } | null>(null)
   const passwordInputId = useId()
-  const [totpTarget, setTotpTarget] = useState<{ id: number; email: string; hasTotp: boolean } | null>(null)
+  const [totpTarget, setTotpTarget] = useState<{ id: number; email: string; hasTotp: boolean; version?: string | null } | null>(null)
   const [totpInput, setTotpInput] = useState('')
   const [totpError, setTotpError] = useState('')
-  const [totpConfirm, setTotpConfirm] = useState<{ id: number; email: string; totpSecret: string } | null>(null)
+  const [totpConfirm, setTotpConfirm] = useState<{ id: number; email: string; totpSecret: string; version: string } | null>(null)
   const totpInputId = useId()
+  const credentialAccountId = useRef<number | null>(null)
   const [logTarget, setLogTarget] = useState<LogTarget | null>(null)
   const [log, setLog] = useState('')
   const [logRunning, setLogRunning] = useState(false)
@@ -328,11 +330,22 @@ export default function AccountsPage() {
     } catch (err) { notify(errorText(err), 'error') } finally { setBusy(false) }
   }
   function editNote(ids: number[], account?: Account) { setNote(account?.note || ''); setNoteTarget({ ids, single: Boolean(account), email: account?.email }) }
+  function focusCredentialActions() {
+    return document.getElementById(`account-actions-${credentialAccountId.current}`) ?? true
+  }
+  async function handleCredentialConflict(err: unknown, close: () => void) {
+    if (!(err instanceof ApiError) || err.status !== 409) return false
+    close()
+    notify(err.message, 'error')
+    await loadAccounts()
+    return true
+  }
   function openPasswordDialog(account: Account) {
+    credentialAccountId.current = account.id
     setPasswordInput('')
     setPasswordError('')
     setPasswordConfirm(null)
-    setPasswordTarget({ id: account.id, email: account.email, hasPassword: Boolean(account.password), currentPassword: account.password })
+    setPasswordTarget({ id: account.id, email: account.email, hasPassword: Boolean(account.password), currentPassword: account.password, version: account.password_version })
   }
   function closePasswordDialog() {
     setPasswordConfirm(null)
@@ -340,15 +353,16 @@ export default function AccountsPage() {
     setPasswordInput('')
     setPasswordError('')
   }
-  async function saveAccountPassword(id: number, password: string) {
+  async function saveAccountPassword(id: number, password: string, version?: string) {
     setBusy(true)
     try {
-      const result = await api<Result>(`/api/accounts/${id}/password`, post({ password }))
+      const result = await api<Result>(`/api/accounts/${id}/password`, post(version ? { password, mode: 'replace', expected_version: version } : { password, mode: 'add' }))
       if (result.ok === false) throw new Error(result.error || '保存密码失败')
-      notify('密码已保存')
+      notify(result.unchanged ? '密码未变化' : '密码已保存', result.unchanged ? 'info' : 'success')
       closePasswordDialog()
       await loadAccounts()
     } catch (err) {
+      if (await handleCredentialConflict(err, closePasswordDialog)) return
       setPasswordConfirm(null)
       notify(errorText(err), 'error')
     } finally {
@@ -368,17 +382,24 @@ export default function AccountsPage() {
       return
     }
     if (passwordTarget.hasPassword) {
+      if (!passwordTarget.version) {
+        closePasswordDialog()
+        notify('账号凭据状态已更新，请重新打开编辑。', 'error')
+        await loadAccounts()
+        return
+      }
       setPasswordError('')
-      setPasswordConfirm({ id: passwordTarget.id, email: passwordTarget.email, password: trimmed })
+      setPasswordConfirm({ id: passwordTarget.id, email: passwordTarget.email, password: trimmed, version: passwordTarget.version })
       return
     }
     await saveAccountPassword(passwordTarget.id, trimmed)
   }
   function openTotpDialog(account: Account) {
+    credentialAccountId.current = account.id
     setTotpInput('')
     setTotpError('')
     setTotpConfirm(null)
-    setTotpTarget({ id: account.id, email: account.email, hasTotp: Boolean(account.totp_enabled) })
+    setTotpTarget({ id: account.id, email: account.email, hasTotp: Boolean(account.totp_enabled), version: account.totp_version })
   }
   function closeTotpDialog() {
     setTotpConfirm(null)
@@ -386,15 +407,16 @@ export default function AccountsPage() {
     setTotpInput('')
     setTotpError('')
   }
-  async function saveAccountTotpSecret(id: number, totpSecret: string) {
+  async function saveAccountTotpSecret(id: number, totpSecret: string, version?: string) {
     setBusy(true)
     try {
-      const result = await api<Result>(`/api/accounts/${id}/totp-secret`, post({ totp_secret: totpSecret }))
+      const result = await api<Result>(`/api/accounts/${id}/totp-secret`, post(version ? { totp_secret: totpSecret, mode: 'replace', expected_version: version } : { totp_secret: totpSecret, mode: 'add' }))
       if (result.ok === false) throw new Error(result.error || '保存 2FA 密钥失败')
       notify(result.unchanged ? '2FA 密钥未变化' : '2FA 密钥已保存', result.unchanged ? 'info' : 'success')
       closeTotpDialog()
       await loadAccounts()
     } catch (err) {
+      if (await handleCredentialConflict(err, closeTotpDialog)) return
       setTotpConfirm(null)
       notify(errorText(err), 'error')
     } finally {
@@ -409,8 +431,14 @@ export default function AccountsPage() {
       return
     }
     if (totpTarget.hasTotp) {
+      if (!totpTarget.version) {
+        closeTotpDialog()
+        notify('账号凭据状态已更新，请重新打开编辑。', 'error')
+        await loadAccounts()
+        return
+      }
       setTotpError('')
-      setTotpConfirm({ id: totpTarget.id, email: totpTarget.email, totpSecret: validated.normalized })
+      setTotpConfirm({ id: totpTarget.id, email: totpTarget.email, totpSecret: validated.normalized, version: totpTarget.version })
       return
     }
     await saveAccountTotpSecret(totpTarget.id, validated.normalized)
@@ -498,7 +526,7 @@ export default function AccountsPage() {
           <TableCell><span title={a.codex_error}><StatusBadge status={codexStatus} label={codexLabel || '未知'} /></span></TableCell>
           <TableCell><PlanCell account={a} onDetails={() => setPromo(a)} /></TableCell>
           <TableCell><div className="flex max-w-48 flex-col gap-1"><span className="truncate text-xs" title={a.note}>{a.note || '—'}</span><span className="text-xs text-muted-foreground">{a.created_at || '—'}</span></div></TableCell>
-          <TableCell><DropdownMenu><DropdownMenuTrigger render={<Button size="icon-sm" variant="ghost" aria-label={`${a.email} 的操作`} />}><MoreHorizontal /></DropdownMenuTrigger><DropdownMenuContent align="end"><DropdownMenuGroup>
+          <TableCell><DropdownMenu><DropdownMenuTrigger render={<Button id={`account-actions-${a.id}`} size="icon-sm" variant="ghost" aria-label={`${a.email} 的操作`} />}><MoreHorizontal /></DropdownMenuTrigger><DropdownMenuContent align="end"><DropdownMenuGroup>
             <DropdownMenuItem disabled={busy} onClick={() => void copySecret(a, format)}>复制整行（当前格式）</DropdownMenuItem><DropdownMenuItem disabled={busy} onClick={() => void copySecret(a, 'login_credentials')}>复制邮箱 / 密码 / 2FA</DropdownMenuItem><DropdownMenuItem disabled={busy} onClick={() => openPasswordDialog(a)}>{a.password ? '修改密码' : '添加密码'}</DropdownMenuItem><DropdownMenuItem disabled={busy || setupBusy} onClick={() => openTotpDialog(a)}>{a.totp_enabled ? '修改 2FA 密钥' : '添加 2FA 密钥'}</DropdownMenuItem><DropdownMenuItem disabled={busy} onClick={() => editNote([a.id], a)}>设置备注</DropdownMenuItem>
           </DropdownMenuGroup><DropdownMenuSeparator /><DropdownMenuGroup>
             <DropdownMenuItem disabled={busy || a.live_check_capabilities?.can_start !== true} onClick={() => confirm({ title: `查活 ${a.email}？`, description: '将重新登录邮箱 OTP 并刷新最新 AT。', url: '/api/accounts/check-live-bulk', body: { account_ids: [a.id], workers }, log: { kind: 'live', email: a.email } })}>查活刷新 AT</DropdownMenuItem><DropdownMenuItem onClick={() => setLogTarget({ kind: 'live', email: a.email })}>查活日志</DropdownMenuItem>
@@ -515,10 +543,10 @@ export default function AccountsPage() {
     </CardContent></Card>
     <Dialog open={Boolean(command)} onOpenChange={(open) => { if (!open) setCommand(null) }}><DialogContent><DialogHeader><DialogTitle>{command?.title || '确认操作'}</DialogTitle><DialogDescription>{command?.description}</DialogDescription></DialogHeader><DialogFooter><Button variant="outline" onClick={() => setCommand(null)}>取消</Button><Button variant="destructive" disabled={busy} onClick={() => { if (command) { const action = command; setCommand(null); void run(action.url, action.body, action) } }}>确认执行</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(noteTarget)} onOpenChange={(open) => { if (!open) setNoteTarget(null) }}><DialogContent><DialogHeader><DialogTitle>{noteTarget?.single ? '设置账号备注' : `统一备注（${noteTarget?.ids.length || 0} 个账号）`}</DialogTitle><DialogDescription>{noteTarget?.email || '所选账号使用相同备注'}；留空清空备注，最多 2000 字符。</DialogDescription></DialogHeader><Input aria-label="账号备注" value={note} maxLength={2000} onChange={(e) => setNote(e.currentTarget.value)} /><DialogFooter><Button variant="outline" onClick={() => setNoteTarget(null)}>取消</Button><Button disabled={busy} onClick={() => { if (noteTarget) { const target = noteTarget; void run(target.single ? `/api/accounts/${target.ids[0]}/note` : '/api/accounts/note-bulk', target.single ? { note } : { account_ids: target.ids, note }).then((saved) => { if (saved) setNoteTarget(null) }) } }}>保存备注</Button></DialogFooter></DialogContent></Dialog>
-    <Dialog open={Boolean(passwordTarget) && !passwordConfirm} onOpenChange={(open) => { if (!open) closePasswordDialog() }}><DialogContent><form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); void submitPasswordForm() }}><DialogHeader><DialogTitle>{passwordTarget?.hasPassword ? '修改本地登录密码' : '添加本地登录密码'}</DialogTitle><DialogDescription><span className="block break-words font-medium text-foreground [overflow-wrap:anywhere]">{passwordTarget?.email}</span><span className="block">仅更新本地记录，不修改远端 OpenAI 密码。</span></DialogDescription></DialogHeader><Field data-invalid={Boolean(passwordError)}><FieldLabel htmlFor={passwordInputId}>ChatGPT 登录密码</FieldLabel><Input id={passwordInputId} type="text" autoComplete="off" placeholder="输入 ChatGPT 登录密码" value={passwordInput} aria-invalid={Boolean(passwordError)} onChange={(e) => { setPasswordInput(e.currentTarget.value); if (passwordError) setPasswordError('') }} /><FieldError>{passwordError}</FieldError></Field><DialogFooter><Button type="button" variant="outline" onClick={closePasswordDialog}>取消</Button><Button type="submit" disabled={busy}>保存密码</Button></DialogFooter></form></DialogContent></Dialog>
-    <Dialog open={Boolean(passwordConfirm)} onOpenChange={(open) => { if (!open) closePasswordDialog() }}><DialogContent><DialogHeader><DialogTitle>覆盖本地密码？</DialogTitle><DialogDescription>将为 <span className="break-words font-medium text-foreground [overflow-wrap:anywhere]">{passwordConfirm?.email}</span> 覆盖本地已保存的 ChatGPT 登录密码。仅更新本地记录，不会修改远端 OpenAI 密码。</DialogDescription></DialogHeader><DialogFooter><Button type="button" variant="outline" onClick={closePasswordDialog}>取消</Button><Button type="button" variant="destructive" disabled={busy} onClick={() => { if (passwordConfirm) void saveAccountPassword(passwordConfirm.id, passwordConfirm.password) }}>确认覆盖</Button></DialogFooter></DialogContent></Dialog>
-    <Dialog open={Boolean(totpTarget) && !totpConfirm} onOpenChange={(open) => { if (!open) closeTotpDialog() }}><DialogContent><form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); void submitTotpForm() }}><DialogHeader><DialogTitle>{totpTarget?.hasTotp ? '修改本地 2FA 密钥' : '添加本地 2FA 密钥'}</DialogTitle><DialogDescription><span className="block break-words font-medium text-foreground [overflow-wrap:anywhere]">{totpTarget?.email}</span><span className="block">仅更新本地记录，不会向 OpenAI 发起远端绑定或校验请求。</span></DialogDescription></DialogHeader><Field data-invalid={Boolean(totpError)}><FieldLabel htmlFor={totpInputId}>2FA 密钥（TOTP Secret）</FieldLabel><Input id={totpInputId} type="text" autoComplete="off" placeholder="输入 Base32 密钥或 otpauth://totp/... 链接" value={totpInput} aria-invalid={Boolean(totpError)} onChange={(e) => { setTotpInput(e.currentTarget.value); if (totpError) setTotpError('') }} /><FieldError>{totpError}</FieldError></Field><DialogFooter><Button type="button" variant="outline" onClick={closeTotpDialog}>取消</Button><Button type="submit" disabled={busy}>保存 2FA 密钥</Button></DialogFooter></form></DialogContent></Dialog>
-    <Dialog open={Boolean(totpConfirm)} onOpenChange={(open) => { if (!open) closeTotpDialog() }}><DialogContent><DialogHeader><DialogTitle>覆盖本地 2FA 密钥？</DialogTitle><DialogDescription>将为 <span className="break-words font-medium text-foreground [overflow-wrap:anywhere]">{totpConfirm?.email}</span> 覆盖本地已保存的 2FA 密钥。仅更新本地记录，不会向 OpenAI 发起远端绑定或校验请求。</DialogDescription></DialogHeader><DialogFooter><Button type="button" variant="outline" onClick={closeTotpDialog}>取消</Button><Button type="button" variant="destructive" disabled={busy} onClick={() => { if (totpConfirm) void saveAccountTotpSecret(totpConfirm.id, totpConfirm.totpSecret) }}>确认覆盖</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog open={Boolean(passwordTarget) && !passwordConfirm} onOpenChange={(open) => { if (!open) closePasswordDialog() }}><DialogContent finalFocus={() => passwordConfirm ? false : focusCredentialActions()}><form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); void submitPasswordForm() }}><DialogHeader><DialogTitle>{passwordTarget?.hasPassword ? '修改本地登录密码' : '添加本地登录密码'}</DialogTitle><DialogDescription><span className="block break-words font-medium text-foreground [overflow-wrap:anywhere]">{passwordTarget?.email}</span><span className="block">仅更新本地记录，不修改远端 OpenAI 密码。</span></DialogDescription></DialogHeader><Field data-invalid={Boolean(passwordError)}><FieldLabel htmlFor={passwordInputId}>ChatGPT 登录密码</FieldLabel><Input id={passwordInputId} type="text" autoComplete="off" placeholder="输入 ChatGPT 登录密码" value={passwordInput} aria-invalid={Boolean(passwordError)} onChange={(e) => { setPasswordInput(e.currentTarget.value); if (passwordError) setPasswordError('') }} /><FieldError>{passwordError}</FieldError></Field><DialogFooter><Button type="button" variant="outline" onClick={closePasswordDialog}>取消</Button><Button type="submit" disabled={busy}>保存密码</Button></DialogFooter></form></DialogContent></Dialog>
+    <Dialog open={Boolean(passwordConfirm)} onOpenChange={(open) => { if (!open) closePasswordDialog() }}><DialogContent finalFocus={focusCredentialActions}><DialogHeader><DialogTitle>覆盖本地密码？</DialogTitle><DialogDescription>将为 <span className="break-words font-medium text-foreground [overflow-wrap:anywhere]">{passwordConfirm?.email}</span> 覆盖本地已保存的 ChatGPT 登录密码。仅更新本地记录，不会修改远端 OpenAI 密码。</DialogDescription></DialogHeader><DialogFooter><Button type="button" variant="outline" onClick={closePasswordDialog}>取消</Button><Button type="button" variant="destructive" disabled={busy} onClick={() => { if (passwordConfirm) void saveAccountPassword(passwordConfirm.id, passwordConfirm.password, passwordConfirm.version) }}>确认覆盖</Button></DialogFooter></DialogContent></Dialog>
+    <Dialog open={Boolean(totpTarget) && !totpConfirm} onOpenChange={(open) => { if (!open) closeTotpDialog() }}><DialogContent finalFocus={() => totpConfirm ? false : focusCredentialActions()}><form className="grid gap-4" onSubmit={(e) => { e.preventDefault(); void submitTotpForm() }}><DialogHeader><DialogTitle>{totpTarget?.hasTotp ? '修改本地 2FA 密钥' : '添加本地 2FA 密钥'}</DialogTitle><DialogDescription><span className="block break-words font-medium text-foreground [overflow-wrap:anywhere]">{totpTarget?.email}</span><span className="block">仅更新本地记录，不会向 OpenAI 发起远端绑定或校验请求。</span></DialogDescription></DialogHeader><Field data-invalid={Boolean(totpError)}><FieldLabel htmlFor={totpInputId}>2FA 密钥（TOTP Secret）</FieldLabel><Input id={totpInputId} type="text" autoComplete="off" placeholder="输入 Base32 密钥或 otpauth://totp/... 链接" value={totpInput} aria-invalid={Boolean(totpError)} onChange={(e) => { setTotpInput(e.currentTarget.value); if (totpError) setTotpError('') }} /><FieldError>{totpError}</FieldError></Field><DialogFooter><Button type="button" variant="outline" onClick={closeTotpDialog}>取消</Button><Button type="submit" disabled={busy}>保存 2FA 密钥</Button></DialogFooter></form></DialogContent></Dialog>
+    <Dialog open={Boolean(totpConfirm)} onOpenChange={(open) => { if (!open) closeTotpDialog() }}><DialogContent finalFocus={focusCredentialActions}><DialogHeader><DialogTitle>覆盖本地 2FA 密钥？</DialogTitle><DialogDescription>将为 <span className="break-words font-medium text-foreground [overflow-wrap:anywhere]">{totpConfirm?.email}</span> 覆盖本地已保存的 2FA 密钥。仅更新本地记录，不会向 OpenAI 发起远端绑定或校验请求。</DialogDescription></DialogHeader><DialogFooter><Button type="button" variant="outline" onClick={closeTotpDialog}>取消</Button><Button type="button" variant="destructive" disabled={busy} onClick={() => { if (totpConfirm) void saveAccountTotpSecret(totpConfirm.id, totpConfirm.totpSecret, totpConfirm.version) }}>确认覆盖</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(logTarget)} onOpenChange={(open) => { if (!open) setLogTarget(null) }}><DialogContent className="max-w-[calc(100vw-2rem)] sm:max-w-4xl"><DialogHeader><DialogTitle>{logTarget?.kind === 'codex' ? 'Codex 补跑日志' : logTarget?.kind === 'live' ? '查活日志' : '2FA 设置日志'}</DialogTitle><DialogDescription className="break-all">{logTarget?.email} · {logRunning ? '运行中，自动刷新' : '已结束 / 暂无运行任务'}</DialogDescription></DialogHeader><pre ref={logContent} className="max-h-[65vh] min-w-0 overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 font-mono text-xs">{log}</pre><DialogFooter><Button variant="outline" onClick={() => { if (logTarget) setLogTarget({ ...logTarget }) }}>刷新日志</Button><Button variant="outline" onClick={() => void copyPlain(log)}>复制日志</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(totp)} onOpenChange={(open) => { if (!open) setTotp(null) }}><DialogContent><DialogHeader><DialogTitle>当前 TOTP 验证码</DialogTitle><DialogDescription className="break-all">{totp?.email} · {totp && totp.expires > now ? `剩余 ${Math.ceil((totp.expires - now) / 1000)} 秒` : '验证码已过期，请重新生成'}</DialogDescription></DialogHeader><p className="font-mono text-3xl tracking-widest" aria-live="polite">{totp && totp.expires > now ? totp.code : '------'}</p><DialogFooter><Button variant="outline" disabled={busy} onClick={() => { if (totp) void getTotp({ id: totp.id, email: totp.email }) }}>重新生成</Button><Button disabled={!totp || totp.expires <= now} onClick={() => void copyPlain(totp?.code || '')}>复制验证码</Button></DialogFooter></DialogContent></Dialog>
     <Dialog open={Boolean(promo)} onOpenChange={(open) => { if (!open) setPromo(null) }}><DialogContent className="max-w-[calc(100vw-2rem)] sm:max-w-2xl"><DialogHeader><DialogTitle>套餐优惠详情</DialogTitle><DialogDescription className="break-all">{promo?.email} · eligible_promo_campaigns</DialogDescription></DialogHeader><pre className="max-h-[65vh] overflow-auto whitespace-pre-wrap break-all rounded-md bg-muted p-3 text-xs">{JSON.stringify(promo?.eligible_promo_campaigns || {}, null, 2)}</pre></DialogContent></Dialog>

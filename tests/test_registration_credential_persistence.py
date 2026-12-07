@@ -104,6 +104,18 @@ class SaveRegistrationPasswordJsonTests(_JsonStoreTestCase):
         self.assertFalse(self.paths["_ACCOUNTS_TXT"].exists())
         self.assertFalse(self.paths["_TOKENS_TXT"].exists())
 
+    def test_stop_keeps_pending_password_and_complete_account_is_not_released(self):
+        email = "stopped-credential@example.com"
+        db.import_outlook_accounts([{"email": email, "password": "m", "client_id": "c", "refresh_token": "r"}])
+        self.assertIsNotNone(db.claim_next_outlook(job_id=42))
+        account_id = db.save_registration_password(email, "pending-password")
+        self.assertTrue(db.release_stopped_registration_email(email, job_id=42))
+        self.assertEqual(db.get_account_credentials(email)["registration_password"], "pending-password")
+        self.assertIsNotNone(db.claim_next_outlook(job_id=43))
+        self.assertEqual(db.insert_account(email=email, access_token="test-token"), account_id)
+        self.assertFalse(db.release_stopped_registration_email(email, job_id=43))
+        self.assertTrue(db.get_account_credentials(email)["complete"])
+
     def test_complete_save_reuses_same_id_and_merges_password(self):
         pending_id = db.save_registration_password("same@example.com", "pw-4")
         complete_id = db.insert_account(
@@ -288,7 +300,15 @@ class SaveRegistrationPasswordSqliteTests(unittest.TestCase):
     def test_sqlite_pending_round_trip_and_complete_same_id(self):
         env_patch, db_patch, store_patch = self._patch()
         with env_patch, db_patch, store_patch:
+            email = "sqlite@example.com"
+            db.save_registration_password_candidate(email, "pw-sqlite")
+            self.assertEqual(db.save_registration_password_candidate(email, "another-pw"), "pw-sqlite")
+            candidate = db.get_account_credentials(email)
+            self.assertEqual(candidate["registration_password_candidate"], "pw-sqlite")
+            self.assertFalse(candidate["registration_password"])
+            self.assertFalse(candidate["complete"])
             pending_id = db.save_registration_password("sqlite@example.com", "pw-sqlite")
+            self.assertEqual(pending_id, candidate["account_id"])
             records = self.store.load("accounts")
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0]["registration_state"], "password_set")
@@ -303,6 +323,7 @@ class SaveRegistrationPasswordSqliteTests(unittest.TestCase):
             creds = db.get_account_credentials("sqlite@example.com")
             self.assertTrue(creds["complete"])
             self.assertEqual(creds["registration_password"], "pw-sqlite")
+            self.assertFalse(creds["registration_password_candidate"])
             self.assertEqual(db.count_accounts(), 1)
 
     def test_sqlite_pending_totp_round_trip_and_promotion(self):

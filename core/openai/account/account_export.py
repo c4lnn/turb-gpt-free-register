@@ -23,6 +23,7 @@ from requests.exceptions import TooManyRedirects
 
 from core.openai.transport.session import BrowserSession, HeaderProfile, attach_sentinel_credentials
 from core.infra.humanize import delay as human_delay
+from core.infra.http_diagnostics import exception_summary, safe_url
 
 logger = logging.getLogger(__name__)
 
@@ -303,8 +304,7 @@ def follow_oauth_callback(
         raise RuntimeError(f"OAuth callback 失败: HTTP {status_code}")
 
     final_url = str(getattr(resp, "url", "") or current_url)
-    landing = urlparse(final_url)
-    logger.info("[OAuth回调] 完成, 最终落点: %s%s", landing.netloc, landing.path)
+    logger.info("[OAuth回调] 完成, 最终落点: %s", safe_url(final_url))
     return getattr(resp, "url", final_url)
 
 
@@ -335,8 +335,7 @@ def fetch_session(session: BrowserSession, *, include_high_entropy: bool = False
     if not data.get("accessToken"):
         response_headers = getattr(resp, "headers", {}) or {}
         content_type = response_headers.get("Content-Type") or response_headers.get("content-type") or "<missing>"
-        response_url = urlparse(str(getattr(resp, "url", "") or url))
-        response_target = f"{response_url.hostname or '<unknown>'}{response_url.path or '/'}"
+        response_target = safe_url(getattr(resp, "url", "") or url)
         user = data.get("user")
         account = data.get("account")
         payload_keys = ",".join(sorted(str(key) for key in data)) or "<empty>"
@@ -421,15 +420,15 @@ def _trigger_reauth_with_retry(session: BrowserSession, email: str) -> str:
                 retryable = False
             if attempt >= max_attempts or not retryable:
                 logger.warning(
-                    "[2FA] 重认证发起失败且不再重试：attempt=%s/%s retryable=%s error=%s: %s",
-                    attempt, max_attempts, retryable, type(exc).__name__, str(exc)[:200],
+                    "[2FA] 重认证发起失败且不再重试：attempt=%s/%s retryable=%s error=%s",
+                    attempt, max_attempts, retryable, exception_summary(exc),
                 )
                 raise
             _clear_twofa_session_circuit(session, source="重认证请求")
             delay = min(120.0, base_delay * (2 ** (attempt - 1)))
             logger.warning(
-                "[2FA] 重认证发起临时失败：attempt=%s/%s error=%s: %s；%.1fs 后重试",
-                attempt, max_attempts, type(exc).__name__, str(exc)[:200], delay,
+                "[2FA] 重认证发起临时失败：attempt=%s/%s error=%s；%.1fs 后重试",
+                attempt, max_attempts, exception_summary(exc), delay,
             )
             if delay > 0:
                 time.sleep(delay)
@@ -461,16 +460,16 @@ def _follow_reauth_with_retry(session: BrowserSession, auth_url: str) -> str:
             retryable = _is_retryable_reauth_error(exc)
             if attempt >= max_attempts or not retryable:
                 logger.warning(
-                    "[2FA] authorize 导航失败且不再重试：attempt=%s/%s retryable=%s error=%s: %s",
-                    attempt, max_attempts, retryable, type(exc).__name__, str(exc)[:200],
+                    "[2FA] authorize 导航失败且不再重试：attempt=%s/%s retryable=%s error=%s",
+                    attempt, max_attempts, retryable, exception_summary(exc),
                 )
                 raise
             _clear_twofa_session_circuit(session, source="authorize 导航")
             delay = min(120.0, base_delay * (2 ** (attempt - 1)))
             logger.warning(
-                "[2FA] authorize 导航临时失败：attempt=%s/%s error=%s: %s；"
+                "[2FA] authorize 导航临时失败：attempt=%s/%s error=%s；"
                 "%.1fs 后复用 CF Cookie 重试",
-                attempt, max_attempts, type(exc).__name__, str(exc)[:200], delay,
+                attempt, max_attempts, exception_summary(exc), delay,
             )
             if delay > 0:
                 time.sleep(delay)
@@ -498,7 +497,7 @@ def _warm_auth_document_for_reauth(session: BrowserSession) -> None:
                 return
             logger.info("[2FA] Auth document 预热返回 HTTP %s，保留响应 Cookie", status)
         except Exception as exc:
-            logger.debug("[2FA] Auth document 预热异常：%s: %s", type(exc).__name__, str(exc)[:160])
+            logger.debug("[2FA] Auth document 预热异常：%s", exception_summary(exc))
         _clear_twofa_session_circuit(session, source="Auth document 预热")
         if attempt < 2:
             time.sleep(float(attempt))
@@ -540,7 +539,7 @@ def _trigger_reauth(session: BrowserSession, email: str) -> str:
     resp.raise_for_status()
     auth_url = resp.json().get("url")
     if not auth_url:
-        raise RuntimeError(f"未拿到 reauth authorize URL: {resp.text}")
+        raise RuntimeError("未拿到 reauth authorize URL")
     return auth_url
 
 
@@ -556,7 +555,7 @@ def _follow_reauth(session: BrowserSession, auth_url: str) -> str:
     resp = session.get(auth_url, headers=headers, allow_redirects=True)
     _rotate_document_navigation_id(session)
     resp.raise_for_status()
-    logger.info(f"[2FA] 落点 URL: {resp.url}")
+    logger.info("[2FA] 落点 URL: %s", safe_url(resp.url))
     return str(getattr(resp, "url", "") or "")
 
 
@@ -651,7 +650,7 @@ def _validate_reauth_otp(
     data = resp.json()
     continue_url = data.get("continue_url")
     if not continue_url:
-        raise RuntimeError(f"OTP 验证响应缺少 continue_url: {data}")
+        raise RuntimeError("OTP 验证响应缺少 continue_url")
     return continue_url
 
 def _exchange_new_token(session: BrowserSession, continue_url: str) -> str:
@@ -675,13 +674,36 @@ def _exchange_new_token(session: BrowserSession, continue_url: str) -> str:
     return new_token
 
 
-def _enroll_totp(session: BrowserSession, access_token: str) -> tuple[str, str]:
+def _build_mfa_post_headers(
+    session: BrowserSession,
+    access_token: str,
+    *,
+    include_high_entropy: bool = False,
+) -> dict:
+    """构造 ChatGPT MFA POST 请求头，显式携带同源 Origin 并按需透传高熵 CH。"""
+    headers = session.get_chatgpt_headers(
+        referer="https://chatgpt.com/",
+        include_high_entropy=include_high_entropy,
+        origin="https://chatgpt.com",
+    )
+    headers.setdefault("origin", "https://chatgpt.com")
+    headers["authorization"] = f"Bearer {access_token}"
+    return headers
+
+
+def _enroll_totp(
+    session: BrowserSession,
+    access_token: str,
+    *,
+    include_high_entropy: bool = False,
+) -> tuple[str, str]:
     """
     步骤6: 注册 TOTP，返回 (secret, session_id)
     """
     url = "https://chatgpt.com/backend-api/accounts/mfa/enroll"
-    headers = session.get_chatgpt_headers(referer="https://chatgpt.com/")
-    headers["authorization"] = f"Bearer {access_token}"
+    headers = _build_mfa_post_headers(
+        session, access_token, include_high_entropy=include_high_entropy,
+    )
 
     body = json.dumps({"factor_type": "totp"})
 
@@ -704,13 +726,16 @@ def _activate_totp(
     access_token: str,
     secret: str,
     session_id: str,
+    *,
+    include_high_entropy: bool = False,
 ) -> bool:
     """
     步骤7: 用 secret 生成 6 位 TOTP 码，激活 2FA。
     """
     url = "https://chatgpt.com/backend-api/accounts/mfa/user/activate_enrollment"
-    headers = session.get_chatgpt_headers(referer="https://chatgpt.com/")
-    headers["authorization"] = f"Bearer {access_token}"
+    headers = _build_mfa_post_headers(
+        session, access_token, include_high_entropy=include_high_entropy,
+    )
 
     totp_code = pyotp.TOTP(secret).now()
     body = json.dumps({
@@ -727,25 +752,31 @@ def _activate_totp(
     return True
 
 
-def _verify_mfa_after_activation(session: BrowserSession, access_token: str) -> None:
+def _verify_mfa_after_activation(
+    session: BrowserSession,
+    access_token: str,
+    *,
+    include_high_entropy: bool = False,
+) -> None:
     """HTTP 200 即接受 activation；复核失败只记诊断，不降级绑定结果。"""
     from core.openai.auth.openai_auth import get_mfa_enabled
     try:
-        if get_mfa_enabled(session, access_token):
+        enabled = (
+            get_mfa_enabled(session, access_token, include_high_entropy=True)
+            if include_high_entropy
+            else get_mfa_enabled(session, access_token)
+        )
+        if enabled:
             logger.info("[2FA] activation 后 mfa_info 确认已启用")
         else:
             logger.warning("[2FA] activation HTTP 200，但 mfa_info 仍报告未启用")
     except Exception as exc:
-        logger.warning(
-            "[2FA] activation HTTP 200，但 mfa_info 复核失败: %s: %s",
-            type(exc).__name__, str(exc)[:160],
-        )
+        logger.warning("[2FA] activation HTTP 200，但 mfa_info 复核失败: %s", exception_summary(exc))
 
 
 def _persist_pending_secret(on_pending_secret, secret: str) -> None:
     if on_pending_secret is None:
         return
-    logger.info("[2FA] TOTP secret 明文恢复值: %s", secret)
     on_pending_secret(secret)
 
 
@@ -754,16 +785,18 @@ def setup_2fa_inline(
     access_token: str,
     *,
     on_pending_secret=None,
+    include_high_entropy: bool = False,
 ) -> str:
     """复用刚注册的会话完成 enroll/activate；返回 secret，失败由调用方回落。"""
     token = str(access_token or "").strip()
     if not token:
         raise RuntimeError("同会话 TOTP 快路径缺少 access_token")
-    secret, session_id = _enroll_totp(session, token)
+    high_entropy_kwargs = {"include_high_entropy": True} if include_high_entropy else {}
+    secret, session_id = _enroll_totp(session, token, **high_entropy_kwargs)
     _persist_pending_secret(on_pending_secret, secret)
     human_delay("form")
-    _activate_totp(session, token, secret, session_id)
-    _verify_mfa_after_activation(session, token)
+    _activate_totp(session, token, secret, session_id, **high_entropy_kwargs)
+    _verify_mfa_after_activation(session, token, **high_entropy_kwargs)
     return secret
 
 
@@ -930,7 +963,7 @@ def setup_2fa(
 
         if step == "callback":
             break
-        raise RuntimeError(f"重认证返回未知或不支持的认证落点: step={step}, url={continue_url}")
+        raise RuntimeError(f"重认证返回未知或不支持的认证落点: step={step}, url={safe_url(continue_url)}")
 
     logger.info("[2FA] 正在交换重认证后的新 token")
     new_token = _exchange_new_token(session, continue_url)

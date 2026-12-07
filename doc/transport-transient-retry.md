@@ -13,7 +13,7 @@
 
 ## 判定规则
 
-按 wreq 原生异常类判定，函数是 `_is_transient_failure()`（`wreq_session.py:73-87`），用 `isinstance` 匹配，子类同样算数；不解析异常消息。
+[`_is_transient_failure()`](../core/infra/wreq_session.py#L78) 按 wreq 原生异常类及其子类判定，不解析异常消息。
 
 | wreq 异常类 | 是否重试 | 含义 | 耗尽后上层收到的异常 |
 |---|---|---|---|
@@ -26,7 +26,9 @@
 | `DecodingError` | 否 | 响应体不完整后对端关闭 | `requests.ConnectionError` |
 | `BodyError` | 否 | 没有可稳定复现的注入方式，未实测；按 OSS 的集合归入不重试 | `requests.ConnectionError` |
 
-`TlsError` 保留在重试集合里是为了与 OSS 的集合一致。`wreq/exceptions.py:36` 的说明称它覆盖握手失败和证书校验失败，但实测的握手失败抛的都是 `ConnectionError`，该分支和 `wreq_session.py:218-219` 的映射在实测场景下都没有命中。
+`TlsError` 的 wreq 文档列出了握手与证书校验失败等场景。回环夹具中的实际握手故障抛出 `ConnectionError`，`TlsError` 的映射由异常注入用例覆盖。
+
+关闭自动重定向时，适配器仅在本次调用的每次尝试都因 `ConnectionError`、`TlsError` 或 `ProxyConnectionError` 在取得响应前失败的情况下，把映射后的异常标记为 `request_not_sent=True`。一旦出现超时、响应或发出后的中断，后续连接建立失败也无法证明整个调用未发送过请求。启用自动重定向时，连接建立错误可能发生在已发送首跳之后，不能据此标记。回环用例验证了握手和代理隧道未建立时源站收到零次请求，以及源站收到 POST 后超时、随后连接建立失败时不会产生未发送标记。
 
 wreq 其余异常类（`BuilderError`、`RedirectError`、`StatusError`、`UpgradeError`、`WebSocketError`、`RustPanic`）不在重试集合里，也不在 `request()` 的 `except` 链里，会以 wreq 原生类型穿透到上层。这些类在正常的 HTTP 请求路径上没有出现过。
 
@@ -84,6 +86,8 @@ FIN 和 RST 抛的异常类不同，只在请求已发出之后有区别：
 
 重试耗尽后抛出的是**最后一次**的异常，经 `wreq_session.py:214-225` 映射。它和「不重试、首次就失败」时上层收到的异常类型相同，上层无法区分两者。
 
+重试日志保留当前重试次数、上限、异常类型以及请求的主机与路径。相对地址只显示路径，无法解析时显示固定占位符。共享会话的 Cookie 变化日志只记录 Cookie 键名和脱敏地址，熔断日志及冷却状态保留 HTTP 状态与脱敏地址。诊断中的异常链摘要仅使用异常类型、适用的响应元数据和脱敏响应地址。URL 查询参数、片段、用户信息、Cookie 值和异常原文均从这些诊断输出中省略。调用方仍可读取原始响应和异常链。
+
 直接构造 `WreqSession` 的调用点都不传重试参数，读取同一组默认值，行为与注册链一致：`core/mail/outlook_client.py:83`、`:399`，`core/openai/codex/codex_oauth.py:247`、`:312`、`:453`，`core/sms/sms_provider.py:63`，`core/sms/smsbower_provider.py:114`，以及 `core/openai/transport/session.py:218`、`:932`。也就是说邮箱、Codex OAuth、短信这些旁路模块的请求同样带这层重试。
 
 ## 与 OSS 的对照
@@ -114,15 +118,15 @@ OSS 对正式 CSRF 的 TLS 错误还有一条换指纹分支（`auth_flow.py:218
 
 wreq 对「握手挂起」和「请求已发出后等响应超时」抛出的异常类型和消息完全相同，都是 `TimeoutError`，消息以 `is_timeout error` 开头、来源为 `TimedOut`。传输层无法区分这两种情况。选择重试超时，就必须接受超时的 POST 会被重发。
 
-对注册主链，受影响的是 `POST /api/accounts/user/register`（`core/openai/auth/openai_auth.py:548`）：
+注册主链的设密请求是 [`POST /api/accounts/user/register`](../core/openai/auth/openai_auth.py#L673)。
 
 - 首次请求超时后重试。如果首次请求其实已被服务端处理，重试会以同一邮箱再次提交。
 - 服务端返回的 `already exists` 不属于可回退的拒绝（`openai_auth.py:204` 的说明），会走 `raise_for_status()` 抛 `HTTPError`。
-- `registration_flow.py:409` 把 `password_state` 记为 `submission_unknown`。
+- 设密时若抛出 `request_not_sent=True` 的传输异常，注册将 `password_state` 恢复为 `not_attempted`，按整轮预算决定是否用同一邮箱和已保存的候选密码重跑。请求可能已发送而设密结果未知时，保持 `submission_unknown`，保留候选密码并按失败类别结束任务。见[整轮重试规则](registration-failure-outcome.md#整轮重试)。
 
-结果是服务端账号已创建、本地记为失败。本地不增加识别逻辑。OSS 的 `classify_error`（`webui/registrar.py:203-237`）按错误文本匹配模式表：先匹配账号类模式，再匹配 `_NETWORK_ERROR_PATTERNS`（`:188-200`），都不命中归 `unknown`。`already exists` 不在两张表里，OSS 对这条错误的分类同样是 `unknown`，两边结果相同。这是按模式表得出的判断，没有用 OSS 实际抛出的异常文本验证。
+服务端可能已设密，但本地仍缺少成功响应。OSS 的 `classify_error`（`webui/registrar.py:203-237`）先匹配账号类，再匹配网络类错误文本。`already exists` 不在两张模式表里，按静态规则归 `unknown`。
 
-其他 POST 的超时重发没有逐个分析。重试集合里的 `ConnectionError`、`ProxyConnectionError` 以及握手阶段的 `TimeoutError` 发生时请求必然没有发出，重发是安全的；有重复提交风险的只有「请求已发出后超时」一种。
+关闭自动重定向时，连接建立错误发生在发送请求前，重试不会重复提交。已发送 POST 后超时，重试可能重复提交。开启自动重定向时，后续跳的连接建立错误也可能触发从原始 URL 重试，此时首跳 POST 可能已被服务端处理。设密请求关闭自动重定向。
 
 ## 未验证项
 

@@ -322,9 +322,8 @@ def _transition_pool_row(
 ) -> bool:
     """在内存行上执行统一状态迁移；force 绕过 can_transition。
 
-    force 仅供三处受控迁移使用：历史状态迁移、人工恢复（restore_email_pool_entry）、
-    网络类失败回池（settle_failed_registration_email）。其余调用方必须遵守 can_transition，
-    它禁止 failed / disabled 等终态被复活。
+    force 仅供受控迁移使用：历史迁移、人工恢复、成功落库和注册回池。
+    其它调用方必须遵守 can_transition，它禁止复活 failed / disabled 等终态。
     """
     current = canonical_status(row.get("status"), missing="disabled", unknown="disabled")
     destination = validate_status(target)
@@ -445,6 +444,25 @@ def settle_failed_registration_email(
             return False
         _save_pool_rows(kind, rows)
         return True
+
+
+def release_stopped_registration_email(email: str, *, job_id: int) -> bool | None:
+    """主动停止只回收本任务占用且尚未建档的池行。无持久化池行时返回 None。"""
+    with _LOCK:
+        kind, rows, row = _pool_rows_for_email_locked(email)
+        if kind is None or rows is None or row is None:
+            return None
+        if canonical_status(row.get("status"), missing="disabled", unknown="disabled") != "registering":
+            return False
+        if str(row.get("registration_job_id")) != str(job_id) or is_complete_account(_pool_account_locked(email, row)):
+            return False
+        _transition_pool_row(row, "available", force=True, change_source="registration_stop", note="注册已停止，邮箱已回池")
+        row["registration_job_id"] = None
+        row["registration_started_at"] = None
+        row["registration_completed_at"] = None
+        _save_pool_rows(kind, rows)
+        return True
+
 
 def claim_specific_email(email: str, *, job_id: int) -> bool:
     """重试任务复用原邮箱：把指定的池行领取为 ``registering``，归属 ``job_id``。
@@ -786,25 +804,6 @@ def mark_registration_failed(
         return True
 
 
-def disable_registration_email(
-    email: str,
-    reason: str | None = None,
-    *,
-    job_id: int | None = None,
-) -> bool:
-    """将邮箱条目标记为 disabled；任何 disabled 条目都不可领取。"""
-    with _LOCK:
-        kind, rows, row = _pool_rows_for_email_locked(email)
-        if row is None or rows is None or kind is None:
-            return False
-        note = str(reason or "邮箱已停用")[:500]
-        if not _transition_pool_row(row, "disabled", note=note, job_id=job_id):
-            return False
-        row["failure_reason"] = note
-        _save_pool_rows(kind, rows)
-        return True
-
-
 def migrate_email_pool_statuses() -> dict[str, int]:
     """幂等迁移旧邮箱池状态，并恢复启动时孤立的注册条目。
 
@@ -999,6 +998,51 @@ def _extract_registration_password(row: dict) -> str:
     else:
         extra = {}
     return str(extra.get("registration_password") or row.get("registration_password") or "").strip()
+
+
+_NO_EXPECTED_VERSION = object()
+
+
+def _account_credential_version(row: dict, field: str) -> str:
+    version = row.get(field)
+    if version:
+        return version
+    # 历史记录首次读取即可获得稳定版本，后续每次实际变更使用随机版本。
+    identity = f"turb-gpt:{field}:{row.get('id')}:{row.get('created_at')}:{row.get('email')}"
+    return uuid.uuid5(uuid.NAMESPACE_URL, identity).hex
+
+
+def _record_credential_change(row: dict, field: str, previous: str, current: str) -> None:
+    if previous != current:
+        row[field] = uuid.uuid4().hex
+
+
+def _validate_credential_precondition(mode: object, expected_version: object) -> None:
+    if mode == "add":
+        if expected_version is not _NO_EXPECTED_VERSION:
+            raise ValueError("首次补录不能指定凭据版本")
+    elif mode == "replace":
+        if not isinstance(expected_version, str) or not expected_version or expected_version != expected_version.strip():
+            raise ValueError("覆盖需要有效的凭据版本")
+    else:
+        raise ValueError("mode 必须为 add 或 replace")
+
+
+def _credential_precondition_matches(row: dict, field: str, current: str, mode: object, expected_version: object) -> bool:
+    if mode == "add":
+        return not current
+    return bool(current) and expected_version == _account_credential_version(row, field)
+
+
+def _canonical_totp_secret(value: object) -> str:
+    return "".join(str(value or "").split()).upper().rstrip("=")
+
+
+def _set_account_totp_secret(row: dict, secret: str | None) -> None:
+    previous = row.get("totp_secret")
+    if previous != secret:
+        _record_credential_change(row, "totp_version", _canonical_totp_secret(previous), _canonical_totp_secret(secret))
+    row["totp_secret"] = secret
 
 
 def is_complete_account(row: dict | None) -> bool:
@@ -1426,23 +1470,14 @@ def _load_accounts() -> list[dict]:
 
 
 def _save_accounts(rows: list[dict]) -> None:
-    for row in rows:
-        row["copy_line"] = _account_line(row)
-    if _sqlite_enabled():
-        _SQLITE_STORE.replace_all("accounts", rows)
-    else:
-        _write_json(_ACCOUNTS_JSON, rows)
+    _save_accounts_backend_only(rows)
     _sync_accounts_txt(rows)
     _sync_tokens_txt(rows)
     _render_static_viewer(account_rows=rows)
 
 
 def _save_accounts_backend_only(rows: list[dict]) -> None:
-    """仅原子写入 accounts 权威后端，不刷新衍生 TXT/token/静态查看器。
-
-    用于中间凭据提前保存：中间记录不得进入完整账号的派生输出，
-    也不得触发邮箱池 used 或成功统计等副作用。
-    """
+    """仅原子写入账号权威后端，不刷新衍生 TXT、Token 和静态查看器。"""
     for row in rows:
         row["copy_line"] = _account_line(row)
     if _sqlite_enabled():
@@ -1498,21 +1533,54 @@ def _find_by_email(rows: list[dict], email: str) -> dict | None:
     return next((r for r in rows if (r.get("email") or "").lower() == target), None)
 
 
-def _merge_extra_json(existing_raw: Any, incoming: dict | None) -> str | None:
+def _merge_account_extra(row: dict, incoming: dict | None) -> None:
     """无损合并 extra_json：新值覆盖同名键，但空值不删除已知密码。
 
     ``registration_password`` 是已确认生效的 OpenAI 登录密码；合并时缺失或
     空值保留旧值，明确非空的新值才覆盖，避免完整保存把提前保存的密码清空。
     """
-    merged = _parse_extra_json(existing_raw)
+    merged = _parse_extra_json(row.get("extra_json"))
     for key, value in (incoming or {}).items():
         if key == "registration_password":
             new_password = str(value or "").strip()
             if new_password:
+                previous = str(merged.get(key) or row.get(key) or "").strip()
+                _record_credential_change(row, "password_version", previous, new_password)
                 merged[key] = new_password
+                row.pop("registration_password_candidate", None)
         else:
             merged[key] = value
-    return json.dumps(merged, ensure_ascii=False) if merged else None
+    row["extra_json"] = json.dumps(merged, ensure_ascii=False) if merged else None
+
+
+def _new_registration_credential_row(accounts: list[dict], email: str) -> dict:
+    now = _now()
+    row = {
+        "id": _next_id(accounts), "email": email, "created_at": now, "updated_at": now,
+        "registration_state": _PENDING_REGISTRATION_STATE,
+    }
+    accounts.append(row)
+    return row
+
+
+def save_registration_password_candidate(email: str, password: str) -> str:
+    """保存待提交密码，返回该邮箱已保留的值。"""
+    with _LOCK:
+        accounts = _load_accounts()
+        row = _find_by_email(accounts, email)
+        if row is None:
+            row = _new_registration_credential_row(accounts, email)
+        else:
+            saved = row.get("registration_password_candidate") or _extract_registration_password(row)
+            if saved:
+                return saved
+            row["updated_at"] = _now()
+        row["registration_password_candidate"] = password
+        try:
+            _save_accounts_backend_only(accounts)
+        except Exception as exc:
+            raise CredentialPersistenceError("注册候选密码保存失败") from exc
+        return password
 
 
 def save_registration_password(email: str, password: str, *, extra: dict | None = None) -> int:
@@ -1533,34 +1601,19 @@ def save_registration_password(email: str, password: str, *, extra: dict | None 
     with _LOCK:
         accounts = _load_accounts()
         existing = _find_by_email(accounts, email)
-        merged_extra = _merge_extra_json(
-            existing.get("extra_json") if existing is not None else None,
-            {**(extra or {}), "registration_password": password},
-        )
         if existing is None:
-            row_id = _next_id(accounts)
-            now = _now()
-            row = {
-                "id": row_id,
-                "email": email,
-                "created_at": now,
-                "updated_at": now,
-                "registration_state": _PENDING_REGISTRATION_STATE,
-                "extra_json": merged_extra,
-            }
-            accounts.append(row)
+            row = _new_registration_credential_row(accounts, email)
         else:
             row = existing
-            row_id = int(row["id"])
-            row["extra_json"] = merged_extra
             if not is_complete_account(row):
                 row["registration_state"] = _PENDING_REGISTRATION_STATE
             row["updated_at"] = _now()
+        _merge_account_extra(row, {**(extra or {}), "registration_password": password})
         try:
             _save_accounts_backend_only(accounts)
         except Exception as exc:
             raise CredentialPersistenceError(f"已生效密码持久化失败: {email}") from exc
-        return row_id
+        return int(row["id"])
 
 
 def get_account_credentials(email: str) -> dict:
@@ -1570,6 +1623,7 @@ def get_account_credentials(email: str) -> dict:
         if row is None:
             return {
                 "registration_password": "",
+                "registration_password_candidate": "",
                 "totp_secret": None,
                 "pending_tfa_secret": None,
                 "account_id": None,
@@ -1578,6 +1632,7 @@ def get_account_credentials(email: str) -> dict:
         extra = _parse_extra_json(row.get("extra_json"))
         return {
             "registration_password": _extract_registration_password(row),
+            "registration_password_candidate": row.get("registration_password_candidate") or "",
             "totp_secret": str(row.get("totp_secret") or "").strip() or None,
             "pending_tfa_secret": str(extra.get("pending_tfa_secret") or "").strip() or None,
             "account_id": int(row.get("id") or 0) or None,
@@ -1627,7 +1682,7 @@ def promote_pending_totp_secret(email: str) -> str:
             secret = str(row.get("totp_secret") or "").strip()
         if not secret:
             raise CredentialPersistenceError(f"账号缺少可恢复 TOTP secret: {email}")
-        row["totp_secret"] = secret
+        _set_account_totp_secret(row, secret)
         extra.pop("pending_tfa_secret", None)
         row["extra_json"] = json.dumps(extra, ensure_ascii=False) if extra else None
         row["updated_at"] = _now()
@@ -1649,6 +1704,10 @@ def _decorate_account(row: dict, *, redact_secrets: bool = False) -> dict:
     }
     out.pop("archived", None)
     out.pop("archived_at", None)
+    out.pop("totp_setup_claim_id", None)
+    out.pop("registration_password_candidate", None)
+    out["password_version"] = _account_credential_version(row, "password_version")
+    out["totp_version"] = _account_credential_version(row, "totp_version")
     if redact_secrets:
         # 公共 DTO 不携带可能包含响应 secret 的原始字段。
         for key in (
@@ -1870,11 +1929,11 @@ def insert_account(
             row = existing
             row_id = int(row["id"])
 
-        extra_json = _merge_extra_json(row.get("extra_json"), extra)
+        _merge_account_extra(row, extra)
+        _set_account_totp_secret(row, totp_secret or row.get("totp_secret"))
 
         row.update({
             "access_token": access_token,
-            "totp_secret": totp_secret if totp_secret else row.get("totp_secret"),
             "user_id": user_id if user_id is not None else row.get("user_id"),
             "user_name": user_name if user_name is not None else row.get("user_name"),
             "plan_type": plan_type if plan_type is not None else row.get("plan_type"),
@@ -1882,7 +1941,6 @@ def insert_account(
             "device_id": device_id if device_id is not None else row.get("device_id"),
             "proxy_used": proxy_used if proxy_used is not None else row.get("proxy_used"),
             "email_source": email_source if email_source is not None else row.get("email_source"),
-            "extra_json": extra_json,
             "registration_state": _COMPLETE_REGISTRATION_STATE,
             "codex_status": codex_status if codex_status is not None else row.get("codex_status"),
             "codex_error": codex_error if codex_error is not None else row.get("codex_error"),
@@ -2201,23 +2259,17 @@ def update_account_plan_check(acc_id: int | None = None, email: str | None = Non
         return True
 
 
-def claim_account_totp_setup(acc_id: int, trigger: str = "manual") -> bool:
-    """原子占用账号 2FA 设置任务；已有未超时任务时返回 False。"""
+def claim_account_totp_setup(acc_id: int, trigger: str = "manual") -> str | None:
+    """原子占用尚无密钥的完整账号，返回此任务的标识。"""
     with _LOCK:
         accounts = _load_accounts()
         row = next((r for r in accounts if int(r.get("id") or 0) == int(acc_id)), None)
-        if row is None:
-            return False
-        current_status = row.get("totp_setup_status")
-        if current_status in {"queued", "running"}:
-            try:
-                stamp_key = "totp_setup_queued_at" if current_status == "queued" else "totp_setup_started_at"
-                stale_after = _PLAN_CHECK_QUEUE_STALE_SECONDS if current_status == "queued" else _PLAN_CHECK_STALE_SECONDS
-                started_at = datetime.fromisoformat(str(row.get(stamp_key) or ""))
-                if (datetime.now() - started_at).total_seconds() < stale_after:
-                    return False
-            except (TypeError, ValueError):
-                pass
+        if row is None or not is_complete_account(row):
+            return None
+        if row.get("totp_setup_status") in {"queued", "running"} or _canonical_totp_secret(row.get("totp_secret")):
+            return None
+        claim_id = uuid.uuid4().hex
+        row["totp_setup_claim_id"] = claim_id
         now = _now()
         row["totp_setup_status"] = "queued"
         row["totp_setup_ok"] = False
@@ -2227,33 +2279,33 @@ def claim_account_totp_setup(acc_id: int, trigger: str = "manual") -> bool:
         row["totp_setup_completed_at"] = None
         row["totp_setup_error"] = None
         row["updated_at"] = now
-        _save_accounts(accounts)
-        return True
+        _save_accounts_backend_only(accounts)
+        return claim_id
 
 
-def mark_account_totp_setup_running(acc_id: int) -> bool:
+def mark_account_totp_setup_running(acc_id: int, *, claim_id: str) -> bool:
     """把 2FA 设置任务标记为运行中。"""
     with _LOCK:
         accounts = _load_accounts()
         row = next((r for r in accounts if int(r.get("id") or 0) == int(acc_id)), None)
-        if row is None or row.get("totp_setup_status") not in {"queued", "running"}:
+        if row is None or row.get("totp_setup_claim_id") != claim_id or row.get("totp_setup_status") != "queued":
             return False
         now = _now()
         row["totp_setup_status"] = "running"
         row["totp_setup_started_at"] = now
         row["totp_setup_error"] = None
         row["updated_at"] = now
-        _save_accounts(accounts)
+        _save_accounts_backend_only(accounts)
         return True
 
 
-def update_account_totp_secret(acc_id: int, result: dict | None = None) -> bool:
+def update_account_totp_secret(acc_id: int, result: dict | None = None, *, claim_id: str | None = None) -> bool:
     """更新账号 2FA/TOTP 设置结果。"""
     result = result or {}
     with _LOCK:
         accounts = _load_accounts()
         row = next((r for r in accounts if int(r.get("id") or 0) == int(acc_id)), None)
-        if row is None:
+        if row is None or row.get("totp_setup_claim_id") != claim_id:
             return False
         status = str(result.get("status") or ("success" if result.get("ok") else "failed"))
         ok = bool(result.get("ok")) and status == "success"
@@ -2262,15 +2314,23 @@ def update_account_totp_secret(acc_id: int, result: dict | None = None) -> bool:
         row["totp_setup_checked_at"] = result.get("checked_at") or _now()
         if status in {"success", "failed", "stopped"}:
             row["totp_setup_completed_at"] = _now()
+            row.pop("totp_setup_claim_id", None)
         row["totp_setup_error"] = None if ok or status == "running" else result.get("error")
         secret = str(result.get("totp_secret") or "").strip()
         if ok and secret:
-            row["totp_secret"] = secret
+            _set_account_totp_secret(row, secret)
+            extra = _parse_extra_json(row.get("extra_json"))
+            if extra.pop("pending_tfa_secret", None) is not None:
+                row["extra_json"] = json.dumps(extra, ensure_ascii=False) if extra else None
         if result.get("message") is not None:
             row["totp_setup_message"] = result.get("message")
-        row["copy_line"] = _account_line(row)
         row["updated_at"] = _now()
-        _save_accounts(accounts)
+        _save_accounts_backend_only(accounts)
+        if ok and secret:
+            try:
+                _render_static_viewer(account_rows=accounts)
+            except OSError:
+                logger.warning("2FA 结果已保存，但静态账号查看页更新失败: account_id=%s", acc_id)
         return True
 
 def update_account_access_token(acc_id: int, access_token: str) -> bool:
@@ -2299,6 +2359,7 @@ def recover_interrupted_totp_setups() -> int:
         for row in accounts:
             if row.get("totp_setup_status") not in {"queued", "running"}:
                 continue
+            row.pop("totp_setup_claim_id", None)
             row["totp_setup_status"] = "failed"
             row["totp_setup_ok"] = False
             row["totp_setup_error"] = "WebUI 重启导致 2FA 设置中断，请重新开启"
@@ -2306,7 +2367,7 @@ def recover_interrupted_totp_setups() -> int:
             row["updated_at"] = now
             recovered += 1
         if recovered:
-            _save_accounts(accounts)
+            _save_accounts_backend_only(accounts)
         return recovered
 
 
@@ -2602,8 +2663,11 @@ def update_account_note(acc_id: int, note: str) -> bool:
         return True
 
 
-def update_account_password(acc_id: int, password: str) -> bool:
+def update_account_password(
+    acc_id: int, password: object, *, mode: object, expected_version: object = _NO_EXPECTED_VERSION,
+) -> dict:
     """更新单个完整账号的本地 ChatGPT 登录密码（extra_json.registration_password）。"""
+    _validate_credential_precondition(mode, expected_version)
     if not isinstance(password, str):
         raise ValueError("密码不能为空")
     normalized = password.strip()
@@ -2613,14 +2677,17 @@ def update_account_password(acc_id: int, password: str) -> bool:
         rows = _load_accounts()
         row = next((r for r in rows if int(r.get("id") or 0) == int(acc_id)), None)
         if row is None or not is_complete_account(row):
-            return False
-        extra = _parse_extra_json(row.get("extra_json"))
-        extra["registration_password"] = normalized
-        row["extra_json"] = json.dumps(extra, ensure_ascii=False)
+            return {"ok": False, "reason": "not_found"}
+        current = _extract_registration_password(row)
+        if not _credential_precondition_matches(row, "password_version", current, mode, expected_version):
+            return {"ok": False, "reason": "conflict"}
+        if current == normalized:
+            return {"ok": True, "updated": False, "unchanged": True}
+        _merge_account_extra(row, {"registration_password": normalized})
         row.pop("registration_password", None)
         row["updated_at"] = _now()
         _save_accounts(rows)
-        return True
+        return {"ok": True, "updated": True, "unchanged": False}
 
 
 def normalize_totp_secret(value: object) -> str:
@@ -2633,7 +2700,10 @@ def normalize_totp_secret(value: object) -> str:
 
     candidate = text
     if text.lower().startswith("otpauth://"):
-        parsed = urlparse(text)
+        try:
+            parsed = urlparse(text)
+        except ValueError:
+            raise ValueError("otpauth 链接格式无效，仅支持 otpauth://totp/...") from None
         if parsed.scheme.lower() != "otpauth" or parsed.netloc.lower() != "totp":
             raise ValueError("otpauth 链接格式无效，仅支持 otpauth://totp/...")
         secrets = parse_qs(parsed.query, keep_blank_values=False).get("secret") or []
@@ -2641,7 +2711,7 @@ def normalize_totp_secret(value: object) -> str:
         if not candidate:
             raise ValueError("otpauth 链接缺少有效的 secret 参数")
 
-    normalized = "".join(candidate.split()).upper().rstrip("=")
+    normalized = _canonical_totp_secret(candidate)
     if not normalized:
         raise ValueError("2FA 密钥不能为空")
 
@@ -2662,8 +2732,11 @@ def normalize_totp_secret(value: object) -> str:
     return normalized
 
 
-def set_account_totp_secret_manual(acc_id: int, totp_secret: str) -> dict:
+def set_account_totp_secret_manual(
+    acc_id: int, totp_secret: object, *, mode: object, expected_version: object = _NO_EXPECTED_VERSION,
+) -> dict:
     """手动设置或覆盖单个完整账号的本地 2FA/TOTP 密钥。"""
+    _validate_credential_precondition(mode, expected_version)
     normalized = normalize_totp_secret(totp_secret)
     with _LOCK:
         rows = _load_accounts()
@@ -2671,23 +2744,17 @@ def set_account_totp_secret_manual(acc_id: int, totp_secret: str) -> dict:
         if row is None or not is_complete_account(row):
             return {"ok": False, "reason": "not_found"}
 
-        current_status = row.get("totp_setup_status")
-        if current_status in {"queued", "running"}:
-            try:
-                stamp_key = "totp_setup_queued_at" if current_status == "queued" else "totp_setup_started_at"
-                stale_after = _PLAN_CHECK_QUEUE_STALE_SECONDS if current_status == "queued" else _PLAN_CHECK_STALE_SECONDS
-                started_at = datetime.fromisoformat(str(row.get(stamp_key) or ""))
-                if (datetime.now() - started_at).total_seconds() < stale_after:
-                    return {"ok": False, "reason": "busy"}
-            except (TypeError, ValueError):
-                return {"ok": False, "reason": "busy"}
+        if row.get("totp_setup_status") in {"queued", "running"}:
+            return {"ok": False, "reason": "busy"}
 
-        existing_norm = "".join(str(row.get("totp_secret") or "").split()).upper().rstrip("=")
+        existing_norm = _canonical_totp_secret(row.get("totp_secret"))
+        if not _credential_precondition_matches(row, "totp_version", existing_norm, mode, expected_version):
+            return {"ok": False, "reason": "conflict"}
         if existing_norm == normalized:
             return {"ok": True, "updated": False, "unchanged": True}
 
         now = _now()
-        row["totp_secret"] = normalized
+        _set_account_totp_secret(row, normalized)
         row["totp_setup_status"] = "success"
         row["totp_setup_ok"] = True
         row["totp_setup_error"] = None
@@ -3121,7 +3188,6 @@ def import_registered_email_accounts(records: list[dict], source: str | None) ->
                 "email": email,
                 "created_at": now,
                 "access_token": access_token,
-                "totp_secret": totp_secret,
                 "user_id": raw.get("user_id"),
                 "user_name": raw.get("user_name") if source == "icloud" else raw.get("user_name") or "Imported Account",
                 "plan_type": raw.get("plan_type"),
@@ -3135,6 +3201,7 @@ def import_registered_email_accounts(records: list[dict], source: str | None) ->
                 "updated_at": now,
                 "original_email_line": original_line,
             }
+            _set_account_totp_secret(account, totp_secret)
             if source == "outlook":
                 account["password"] = pool_row.get("password")
                 account["client_id"] = pool_row.get("client_id")

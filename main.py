@@ -13,6 +13,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from config import REGISTER_EMAIL, REGISTER_NAME  # 这两个一般不在 WebUI 改
 # 可热改的，按模块属性方式读
 from config import email as _email_cfg
+from core.infra.http_diagnostics import exception_summary
 from core.openai.account.account_export import create_batch_archive_dir
 from core.openai.register.name_samples import random_display_name
 from core.openai.register.profile_utils import generate_random_birthday
@@ -185,9 +186,9 @@ def run_one_batch_item(index: int, total: int, batch_dir=None) -> dict:
             # proxy 不传 → BrowserSession 会从 PROXY_POOL 随机抽
         )
     except Exception as exc:
-        logger.error(f"[批量] 第 {index + 1} 个注册准备阶段失败: {type(exc).__name__}: {exc}")
-        logger.debug("准备阶段错误详情:", exc_info=True)
-        return {"success": False, "error": str(exc)}
+        error = exception_summary(exc)
+        logger.error("[批量] 第 %s 个注册准备阶段失败: %s", index + 1, error)
+        return {"success": False, "error": error}
 
 
 def run_serial_batch(count: int, delay: float, continue_on_fail: bool, batch_dir=None) -> list[dict]:
@@ -245,9 +246,9 @@ def run_parallel_batch(
                 try:
                     result = future.result()
                 except Exception as exc:
-                    logger.error(f"[批量] 第 {index + 1}/{count} 个注册线程异常: {type(exc).__name__}: {exc}")
-                    logger.debug("线程错误详情:", exc_info=True)
-                    result = {"success": False, "error": str(exc)}
+                    error = exception_summary(exc)
+                    logger.error("[批量] 第 %s/%s 个注册线程异常: %s", index + 1, count, error)
+                    result = {"success": False, "error": error}
                 results.append(result)
 
                 if not _is_success(result) and not continue_on_fail:

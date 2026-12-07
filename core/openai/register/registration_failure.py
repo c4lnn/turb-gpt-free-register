@@ -85,7 +85,7 @@ SENTINEL_SDK_SOLVE_CATEGORIES = frozenset({
 GEO_PROXY_CATEGORY = "proxy"
 
 
-def _is_cloudflare_challenge(response) -> bool:
+def is_cloudflare_challenge(response) -> bool:
     """响应是否为 Cloudflare 挑战页。与 ``core/infra/http_diagnostics.py`` 读同一个头、同一判定。"""
     headers = getattr(response, "headers", None)
     if not headers:
@@ -105,7 +105,7 @@ def classify_failure(exc: BaseException) -> str:
                         requests_exceptions.ProxyError)):
         return FailureCategory.NETWORK
 
-    if isinstance(exc, requests_exceptions.HTTPError) and _is_cloudflare_challenge(exc.response):
+    if isinstance(exc, requests_exceptions.HTTPError) and is_cloudflare_challenge(exc.response):
         return FailureCategory.NETWORK
 
     if isinstance(exc, SentinelRequestError):

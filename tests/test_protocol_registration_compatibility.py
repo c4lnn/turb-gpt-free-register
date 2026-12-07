@@ -40,7 +40,7 @@ class _AuthApiSession:
             headers["x-openai-document-navigation-id"] = self.auth_document_navigation_id
         return headers
 
-    def post(self, url, headers=None, data=None):
+    def post(self, url, headers=None, data=None, *, allow_redirects=True):
         self.calls.append((url, headers or {}, data or ""))
         payload = {"page": {"type": "about_you"}, "continue_url": "https://auth.openai.com/about-you"}
         return _Response(payload=payload, url=url)

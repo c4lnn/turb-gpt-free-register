@@ -5,6 +5,7 @@ OpenAI Auth 模块
 以及 sentinel.openai.com 的 sentinel token 请求（步骤6、9、11）
 """
 import base64
+import inspect
 import json
 import logging
 import random
@@ -31,6 +32,147 @@ def _rotate_document_navigation_id(session: BrowserSession) -> None:
     rotate = getattr(session, "rotate_document_navigation_id", None)
     if callable(rotate):
         rotate()
+
+
+def _reset_auth_document_navigation_context(session: BrowserSession) -> None:
+    reset = getattr(session, "reset_auth_document_navigation_context", None)
+    if callable(reset):
+        reset()
+        return
+    _rotate_document_navigation_id(session)
+    if hasattr(session, "auth_page"):
+        session.auth_page = ""
+
+
+def _extract_auth_page_from_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return ""
+    for value in parse_qs(parsed.query).get("auth_page") or []:
+        cleaned = str(value or "").strip()
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def _resolve_auth_page(session) -> str:
+    raw = getattr(session, "auth_page", "")
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def _sync_auth_page_from_urls(session, *urls: str) -> str:
+    latest = ""
+    for candidate in urls:
+        found = _extract_auth_page_from_url(candidate)
+        if found:
+            latest = found
+    if latest:
+        session.auth_page = latest
+    return _resolve_auth_page(session)
+
+
+def _iter_response_urls(resp) -> list[str]:
+    urls: list[str] = []
+    history = getattr(resp, "history", None)
+    if isinstance(history, (list, tuple)):
+        for item in history:
+            item_url = str(getattr(item, "url", "") or "").strip()
+            if item_url:
+                urls.append(item_url)
+            item_headers = getattr(item, "headers", None)
+            if isinstance(item_headers, Mapping):
+                for k, v in item_headers.items():
+                    if str(k).lower() == "location" and str(v or "").strip():
+                        urls.append(urljoin(item_url or "https://auth.openai.com/", str(v).strip()))
+    final_url = str(getattr(resp, "url", "") or "").strip()
+    if final_url:
+        urls.append(final_url)
+    return urls
+
+
+def _sync_auth_page_from_response(session, resp) -> str:
+    return _sync_auth_page_from_urls(session, *_iter_response_urls(resp))
+
+
+def _sync_auth_page_from_data(session, data) -> str:
+    if not isinstance(data, dict):
+        return _resolve_auth_page(session)
+    continue_url = get_auth_continue_url(data)
+    return _sync_auth_page_from_urls(session, continue_url)
+
+
+def _accepts_kwarg(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _build_auth_headers(
+    session,
+    *,
+    referer: str = "https://auth.openai.com/",
+    header_profile: HeaderProfile = HeaderProfile.STANDARD,
+    include_high_entropy: bool = False,
+    accept: str | None = None,
+    content_type: str | None = "application/json",
+    auth_page: str | None = None,
+    pass_default_header_profile: bool = False,
+) -> dict:
+    """Construct Auth JSON headers while preserving compatibility with minimal session stubs."""
+    getter = session.get_auth_headers
+    kwargs = {"referer": referer}
+    if (pass_default_header_profile or header_profile is not HeaderProfile.STANDARD) and _accepts_kwarg(getter, "header_profile"):
+        kwargs["header_profile"] = header_profile
+    if accept is not None and _accepts_kwarg(getter, "accept"):
+        kwargs["accept"] = accept
+    if include_high_entropy and _accepts_kwarg(getter, "include_high_entropy"):
+        kwargs["include_high_entropy"] = True
+    ap = _resolve_auth_page(session) if auth_page is None else str(auth_page or "").strip()
+    if ap and _accepts_kwarg(getter, "auth_page"):
+        kwargs["auth_page"] = ap
+    if content_type is None and _accepts_kwarg(getter, "content_type"):
+        kwargs["content_type"] = None
+    headers = getter(**kwargs)
+    if isinstance(headers, dict):
+        if ap and not any(str(k).lower() == "openai-auth-page" for k in headers):
+            headers["openai-auth-page"] = ap
+        if content_type is None:
+            headers.pop("content-type", None)
+            headers.pop("Content-Type", None)
+    return headers
+
+
+def _build_auth_session_dump_headers(
+    session,
+    *,
+    referer: str = "https://auth.openai.com/",
+    include_high_entropy: bool = False,
+    auth_page: str | None = None,
+) -> dict:
+    ap = _resolve_auth_page(session) if auth_page is None else str(auth_page or "").strip()
+    getter = getattr(session, "get_auth_session_dump_headers", None)
+    if callable(getter):
+        kwargs = {"referer": referer, "include_high_entropy": include_high_entropy}
+        if auth_page is not None and _accepts_kwarg(getter, "auth_page"):
+            kwargs["auth_page"] = ap
+        elif ap and _accepts_kwarg(getter, "auth_page"):
+            kwargs["auth_page"] = ap
+        headers = getter(**kwargs)
+        if isinstance(headers, dict) and auth_page == "":
+            headers.pop("openai-auth-page", None)
+        return headers
+    headers = {"accept": "*/*", "referer": referer}
+    if ap:
+        headers["openai-auth-page"] = ap
+    return headers
 
 
 class SentinelRequestError(RuntimeError):
@@ -76,16 +218,7 @@ class PasswordRejectedError(RuntimeError):
 
 
 class PasswordRegistrationRejectedError(RuntimeError):
-    """新号设置密码（user/register）被服务端明确拒绝。
-
-    仅当服务端明确拒绝本次设置密码（如 registration_disallowed）时抛出；
-    未知 4xx、CF 挑战、429、网络结果不明均不得归入此类，不得据此进入
-    passwordless OTP 回退。携带解析后的结构化 result。
-    """
-
-    def __init__(self, message: str, result: dict | None = None):
-        super().__init__(message)
-        self.result = result or {}
+    """新号设密被服务端明确拒绝（例如 registration_disallowed）。"""
 
 
 # 远端返回这些 error code 时，判定邮箱素材已废，不再重试。
@@ -223,11 +356,7 @@ def _is_explicit_password_rejection(status: int, body: str, code: str) -> bool:
 
 
 def _is_explicit_registration_rejection(status: int, body: str, code: str) -> bool:
-    """仅把 user/register 的明确业务拒绝（registration_disallowed）归为设置密码拒绝。
-
-    already exists / 409 invalid_state 表示账号已存在或状态冲突，不是"可继续 OTP"
-    的密码设置拒绝，不得据此进入回退。
-    """
+    """区分明确拒绝设密与账号已存在或认证状态冲突。"""
     if status not in (400, 401, 403, 409, 422):
         return False
     if code and code.strip().lower() in _REGISTRATION_REJECTION_CODES:
@@ -366,6 +495,7 @@ def follow_authorize(
         include_high_entropy=include_high_entropy,
     )
     current_url = authorize_url
+    hop_urls = [authorize_url]
     for redirect_count in range(31):
         resp = session.get(current_url, headers=headers, allow_redirects=False)
         status = int(getattr(resp, "status_code", 0) or 0)
@@ -377,9 +507,11 @@ def follow_authorize(
         if redirect_count == 30:
             raise RuntimeError("authorize 重定向超过 30 次")
         current_url = urljoin(current_url, location)
-    _rotate_document_navigation_id(session)
+        hop_urls.append(current_url)
+    _reset_auth_document_navigation_context(session)
     resp.raise_for_status()
     final_url = str(getattr(resp, "url", "") or "")
+    _sync_auth_page_from_urls(session, *hop_urls, *_iter_response_urls(resp), final_url)
     # 保留本次已取得的最终响应的可安全解析状态，供注册专用分类入口使用；
     # 不新增第二次 authorize 导航。落地为 HTML 文档时无结构化 page.type/mode，
     # 仅记录落地 URL 与状态码，由 get_registration_state 按路径严格判定。
@@ -547,28 +679,38 @@ def register_user(
     *,
     include_high_entropy: bool = False,
 ) -> dict:
-    """按成功样本提交邮箱和密码，返回 OTP 发送导航地址。"""
+    """提交邮箱和密码，返回确认设密成功的后续认证状态。"""
     url = "https://auth.openai.com/api/accounts/user/register"
-    headers = session.get_auth_headers(
-        referer="https://auth.openai.com/", include_high_entropy=include_high_entropy,
+    headers = _build_auth_headers(
+        session, referer="https://auth.openai.com/", include_high_entropy=include_high_entropy,
     )
     attach_sentinel_credentials(headers, sentinel_header, so_header)
     body = json.dumps({"password": password, "username": email}, separators=(",", ":"))
     logger.info("[步骤7] 提交邮箱和密码：%s", email)
-    resp = session.post(url, headers=headers, data=body)
-    if resp.status_code != 200:
-        body_text = _response_text(resp)
-        code = _extract_error_code(resp)
-        if _is_explicit_registration_rejection(resp.status_code, body_text, code):
-            # 保留结构化 result（可能含服务端 advertise 的 continue_url），
-            # 供上层判断是否存在可继续的 OTP 路径；不得据此擅自回退。
-            raise PasswordRegistrationRejectedError(
-                f"设置密码被服务端明确拒绝: status={resp.status_code} code={code or 'unknown'}",
-                result=_try_response_json(resp),
-            )
-        logger.error("[步骤7] user/register 失败 status=%s", resp.status_code)
+    resp = session.post(url, headers=headers, data=body, allow_redirects=False)
+    status = resp.status_code
+    if status != 200:
+        if status >= 400:
+            data = _try_response_json(resp)
+            error = data.get("error")
+            code = str(error.get("code") or "") if isinstance(error, dict) else ""
+            if _is_explicit_registration_rejection(status, _response_text(resp), code):
+                _sync_auth_page_from_data(session, data)
+                raise PasswordRegistrationRejectedError(
+                    f"设置密码被服务端明确拒绝: status={status} code={code or 'unknown'}",
+                )
+        logger.error("[步骤7] user/register 失败 status=%s", status)
         resp.raise_for_status()
-    data = resp.json()
+        raise RuntimeError(f"user/register 返回 HTTP {status}，需要 HTTP 200")
+    try:
+        data = resp.json()
+    except ValueError as exc:
+        raise RuntimeError("user/register 响应无法解析") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("user/register 响应结构无效")
+    if data.get("error") or data.get("success") is False:
+        raise RuntimeError("user/register 返回业务失败")
+    _sync_auth_page_from_data(session, data)
     return data
 
 
@@ -582,6 +724,7 @@ def navigate_email_otp_send(
     url = str(continue_url or "https://auth.openai.com/api/accounts/email-otp/send")
     if url.startswith("/"):
         url = "https://auth.openai.com" + url
+    _sync_auth_page_from_urls(session, url)
     headers = session.get_auth_navigate_headers(
         referer="https://auth.openai.com/",
         include_high_entropy=include_high_entropy,
@@ -590,6 +733,7 @@ def navigate_email_otp_send(
     resp = session.get(url, headers=headers, allow_redirects=True)
     resp.raise_for_status()
     final_url = str(getattr(resp, "url", "") or "")
+    _sync_auth_page_from_response(session, resp)
     if "/email-verification" not in final_url:
         raise RuntimeError(f"OTP 发送导航落点异常: {final_url}")
     return final_url
@@ -611,6 +755,7 @@ def send_email_otp(
     if resp.status_code >= 400:
         logger.warning("[OTP] 重新发送验证码失败 status=%s", resp.status_code)
         resp.raise_for_status()
+    _sync_auth_page_from_response(session, resp)
     logger.info("[OTP] 重新发送验证码请求完成，status=%s", resp.status_code)
 
 
@@ -642,7 +787,7 @@ def validate_email_otp(
     """
     url = "https://auth.openai.com/api/accounts/email-otp/validate"
 
-    headers = session.get_auth_headers(referer=referer, include_high_entropy=include_high_entropy)
+    headers = _build_auth_headers(session, referer=referer, include_high_entropy=include_high_entropy)
     attach_sentinel_credentials(headers, sentinel_header, so_header)
     if so_header:
         logger.info("[步骤10] 已添加 openai-sentinel-so-token 头")
@@ -672,6 +817,7 @@ def validate_email_otp(
         resp.raise_for_status()
 
     data = resp.json()
+    _sync_auth_page_from_data(session, data)
     page_type = data.get('page', {}).get('type')
     logger.info(f"[步骤10] 验证码验证成功: {page_type}")
     logger.info("[步骤10] 后续地址存在: %s", bool(data.get("continue_url")))
@@ -703,8 +849,8 @@ def create_account(
     """
     url = "https://auth.openai.com/api/accounts/create_account"
 
-    headers = session.get_auth_headers(
-        referer="https://auth.openai.com/", include_high_entropy=include_high_entropy,
+    headers = _build_auth_headers(
+        session, referer="https://auth.openai.com/", include_high_entropy=include_high_entropy,
     )
     attach_sentinel_credentials(headers, sentinel_header, so_header)
     if so_header:
@@ -723,6 +869,7 @@ def create_account(
         resp.raise_for_status()
 
     data = resp.json()
+    _sync_auth_page_from_data(session, data)
     log_cookies = getattr(session, "log_cookie_names", None)
     if callable(log_cookies):
         log_cookies("create_account_complete")
@@ -917,8 +1064,8 @@ def select_workspace_continue_url(
         raise ValueError("workspace_id 为空，无法选择工作区")
 
     url = "https://auth.openai.com/api/accounts/workspace/select"
-    headers = session.get_auth_headers(
-        referer=referer, include_high_entropy=include_high_entropy,
+    headers = _build_auth_headers(
+        session, referer=referer, include_high_entropy=include_high_entropy,
     )
     resp = session.post(
         url, headers=headers, data=json.dumps({"workspace_id": wid}), allow_redirects=False,
@@ -951,7 +1098,9 @@ def select_workspace_continue_url(
                     break
     if not next_url:
         raise RuntimeError(f"workspace/select 响应缺少下一跳地址: status={status}")
-    return urljoin("https://auth.openai.com", next_url)
+    resolved_url = urljoin("https://auth.openai.com", next_url)
+    _sync_auth_page_from_urls(session, resolved_url)
+    return resolved_url
 
 
 def get_auth_step(result) -> str:
@@ -1022,6 +1171,106 @@ def get_registration_state(session, landing_url, intent="signup", page_state=Non
     return _registration_state(kind, step, page, landing, source, otp_delivery_required)
 
 
+def _extract_login_method_types(login_methods) -> list[str]:
+    methods: list[str] = []
+    if not isinstance(login_methods, list):
+        return methods
+    for item in login_methods:
+        if isinstance(item, dict):
+            mtype = str(item.get("type") or "").strip().lower()
+        elif isinstance(item, str):
+            mtype = item.strip().lower()
+        else:
+            mtype = ""
+        if mtype and mtype not in methods:
+            methods.append(mtype)
+    return methods
+
+
+def fetch_client_auth_session_dump(
+    session: BrowserSession,
+    *,
+    referer: str = "https://auth.openai.com/",
+    include_high_entropy: bool = False,
+    auth_page: str | None = None,
+) -> dict:
+    """读取 Auth 服务端权威 client_auth_session_dump 状态。"""
+    url = "https://auth.openai.com/api/accounts/client_auth_session_dump"
+    headers = _build_auth_session_dump_headers(
+        session,
+        referer=referer,
+        include_high_entropy=include_high_entropy,
+        auth_page=auth_page,
+    )
+    resp = session.get(url, headers=headers, allow_redirects=False)
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status >= 400:
+        _raise_for_account_unusable_response(resp)
+        resp.raise_for_status()
+    if status != 200:
+        raise RuntimeError(f"client_auth_session_dump 返回 HTTP {status}，需要 HTTP 200")
+    try:
+        data = resp.json()
+    except Exception as exc:
+        raise RuntimeError("client_auth_session_dump 响应无法解析") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("client_auth_session_dump 响应结构无效")
+    _sync_auth_page_from_data(session, data)
+    return data
+
+
+def classify_email_verification_session_dump(dump_data: dict, fallback_url: str = "") -> dict:
+    """依据 client_auth_session_dump 对 /email-verification 落点进行精准分类。"""
+    if not isinstance(dump_data, dict):
+        raise RuntimeError("client_auth_session_dump 响应结构无效")
+    if "client_auth_session" in dump_data:
+        cas = dump_data.get("client_auth_session")
+        if not isinstance(cas, dict):
+            raise RuntimeError("client_auth_session 字段结构无效")
+    else:
+        cas = dump_data
+
+    mode = str(cas.get("email_verification_mode") or "").strip().lower()
+    if not mode:
+        raise RuntimeError("client_auth_session_dump 缺少 email_verification_mode")
+
+    signup_mode = str(cas.get("signup_mode") or "").strip().lower()
+    raw_login_methods = cas.get("login_methods")
+    preserved_login_methods = list(raw_login_methods) if isinstance(raw_login_methods, list) else []
+    method_types = _extract_login_method_types(raw_login_methods)
+    otp_send_pending = bool(cas.get("passwordless_email_otp_send_pending"))
+    landing = str(fallback_url or "").strip() or "https://auth.openai.com/email-verification"
+    payload = {"email_verification_mode": mode}
+    if signup_mode:
+        payload["signup_mode"] = signup_mode
+    if preserved_login_methods:
+        payload["login_methods"] = preserved_login_methods
+    page = {"type": "email_otp_verification", "payload": payload}
+
+    if mode == "passwordless_signup":
+        if "password" in method_types:
+            raise RuntimeError("client_auth_session_dump 状态冲突: passwordless_signup 不应包含 password 登录方式")
+        state = _registration_state(
+            "new_password", "password", page, landing, "client_auth_session_dump", False,
+        )
+    elif mode == "passwordless_login":
+        state = _registration_state(
+            "existing", "otp", page, landing, "client_auth_session_dump", otp_send_pending,
+        )
+    else:
+        raise RuntimeError(f"client_auth_session_dump 返回不支持的 email_verification_mode: {mode}")
+
+    state.update({
+        "email_verification_mode": mode,
+        "signup_mode": signup_mode,
+        "login_methods": preserved_login_methods,
+        "login_method_types": method_types,
+        "passwordless_email_otp_send_pending": otp_send_pending,
+        "passwordless_signup_from_default_redirect": bool(cas.get("passwordless_signup_from_default_redirect")),
+    })
+    return state
+
+
 def _classify_authorize_probe(data: dict, *, strict: bool = False) -> dict:
     """按 OSS authorize_continue 响应映射认证状态；strict 用于拒绝未知慢路径落点。"""
     page = data.get("page") if isinstance(data.get("page"), dict) else {}
@@ -1068,7 +1317,7 @@ def probe_registration_state(
     sentinel_header, _ = build_sentinel_header(
         session, sentinel_resp, "authorize_continue", consume_so=False,
     )
-    headers = session.get_auth_headers(referer=referer, include_high_entropy=include_high_entropy)
+    headers = _build_auth_headers(session, referer=referer, include_high_entropy=include_high_entropy)
     attach_sentinel_credentials(headers, sentinel_header)
     payload = {"username": {"kind": "email", "value": email}}
     if screen_hint is not None:
@@ -1080,6 +1329,8 @@ def probe_registration_state(
         allow_redirects=False,
     )
     status = int(getattr(response, "status_code", 0) or 0)
+    if not strict and status >= 400:
+        response.raise_for_status()
     if status not in (200, 204):
         raise RuntimeError(f"authorize_continue 状态探测失败: HTTP {status}")
 
@@ -1093,6 +1344,7 @@ def probe_registration_state(
         if strict:
             raise RuntimeError("authorize_continue 响应结构无效")
         return _registration_state("new_password", "password", {}, "", "probe_parse_fallback")
+    _sync_auth_page_from_data(session, data)
     state = _classify_authorize_probe(data, strict=strict)
     if strict and state["step"] == "unknown":
         raise RuntimeError("authorize_continue 返回未知登录落点")
@@ -1124,11 +1376,72 @@ def _totp_code(secret: str) -> str:
         return ""
 
 
+def _build_login_auth_headers(
+    session,
+    *,
+    header_profile: HeaderProfile = HeaderProfile.STANDARD,
+    include_high_entropy: bool = False,
+    accept: str | None = None,
+    content_type: str | None = "application/json",
+) -> dict:
+    """Construct auth headers for login/MFA calls while preserving stub compatibility."""
+    return _build_auth_headers(
+        session,
+        referer="https://auth.openai.com/",
+        header_profile=header_profile,
+        include_high_entropy=include_high_entropy,
+        accept=accept,
+        content_type=content_type,
+        pass_default_header_profile=True,
+    )
+
+
+def send_passwordless_otp(
+    session,
+    *,
+    header_profile: HeaderProfile = HeaderProfile.STANDARD,
+    include_high_entropy: bool = False,
+) -> dict:
+    """在 passwordless_login 待发码状态调用 POST /api/accounts/passwordless/send-otp。"""
+    flow = "authorize_continue"
+    sentinel_resp = request_sentinel_token(session, flow, header_profile=header_profile)
+    sentinel_header, _ = build_sentinel_header(session, sentinel_resp, flow, consume_so=False)
+    headers = _build_login_auth_headers(
+        session,
+        header_profile=header_profile,
+        include_high_entropy=include_high_entropy,
+        accept="*/*",
+        content_type=None,
+    )
+    attach_sentinel_credentials(headers, sentinel_header)
+    resp = session.post(
+        "https://auth.openai.com/api/accounts/passwordless/send-otp",
+        headers=headers,
+        allow_redirects=False,
+    )
+    status = int(getattr(resp, "status_code", 0) or 0)
+    if status >= 400:
+        _raise_for_account_unusable_response(resp)
+        resp.raise_for_status()
+    data = _try_response_json(resp)
+    if isinstance(data, dict) and data:
+        _sync_auth_page_from_data(session, data)
+        return data
+    return {
+        "page": {"type": "email_otp_verification", "payload": {"email_verification_mode": "passwordless_login"}},
+        "continue_url": "https://auth.openai.com/email-verification",
+    }
+
+
 def _mfa_issue_challenge(
     session, factor_id: str, *, header_profile: HeaderProfile = HeaderProfile.STANDARD,
+    include_high_entropy: bool = False,
 ) -> dict:
-    headers = session.get_auth_headers(
-        referer="https://auth.openai.com/", accept="*/*", header_profile=header_profile,
+    headers = _build_login_auth_headers(
+        session,
+        accept="*/*",
+        header_profile=header_profile,
+        include_high_entropy=include_high_entropy,
     )
     resp = session.post(
         "https://auth.openai.com/api/accounts/mfa/issue_challenge",
@@ -1145,12 +1458,15 @@ def _mfa_issue_challenge(
 def _mfa_verify(
     session, factor_id: str, code: str, *,
     header_profile: HeaderProfile = HeaderProfile.STANDARD,
+    include_high_entropy: bool = False,
 ) -> dict:
     flow = "verify_mfa"
     sentinel_resp = request_sentinel_token(session, flow, header_profile=header_profile)
     sentinel_header, so_header = build_sentinel_header(session, sentinel_resp, flow)
-    headers = session.get_auth_headers(
-        referer="https://auth.openai.com/", header_profile=header_profile,
+    headers = _build_login_auth_headers(
+        session,
+        header_profile=header_profile,
+        include_high_entropy=include_high_entropy,
     )
     attach_sentinel_credentials(
         headers, sentinel_header,
@@ -1165,18 +1481,23 @@ def _mfa_verify(
     if resp.status_code >= 400:
         _raise_for_account_unusable_response(resp)
         resp.raise_for_status()
-    return resp.json()
+    data = resp.json()
+    _sync_auth_page_from_data(session, data)
+    return data
 
 
 def verify_login_password(
     session, password: str, *, header_profile: HeaderProfile = HeaderProfile.STANDARD,
+    include_high_entropy: bool = False,
 ) -> dict:
     """密码验证；每次为 password_verify flow 取得独立 Sentinel 凭据。"""
     flow = "password_verify"
     sentinel_resp = request_sentinel_token(session, flow, header_profile=header_profile)
     sentinel_header, so_header = build_sentinel_header(session, sentinel_resp, flow)
-    headers = session.get_auth_headers(
-        referer="https://auth.openai.com/", header_profile=header_profile,
+    headers = _build_login_auth_headers(
+        session,
+        header_profile=header_profile,
+        include_high_entropy=include_high_entropy,
     )
     attach_sentinel_credentials(
         headers, sentinel_header,
@@ -1193,12 +1514,16 @@ def verify_login_password(
         code = _extract_error_code(resp)
         _raise_for_account_unusable_response(resp)
         if _is_explicit_password_rejection(resp.status_code, body_text, code):
+            err_result = _try_response_json(resp)
+            _sync_auth_page_from_data(session, err_result)
             raise PasswordRejectedError(
                 f"登录密码被服务端明确拒绝: status={resp.status_code} code={code or 'unknown'}",
-                result=_try_response_json(resp),
+                result=err_result,
             )
         resp.raise_for_status()
-    return resp.json()
+    data = resp.json()
+    _sync_auth_page_from_data(session, data)
+    return data
 
 
 
@@ -1206,8 +1531,10 @@ def verify_login_password(
 def _login_otp_resend(session, *, include_high_entropy: bool = False) -> dict:
     """POST /api/accounts/email-otp/resend：复用当前 challenge 重发，不切换 state。"""
     url = "https://auth.openai.com/api/accounts/email-otp/resend"
-    headers = session.get_auth_headers(
-        referer="https://auth.openai.com/email-verification", include_high_entropy=include_high_entropy,
+    headers = _build_auth_headers(
+        session,
+        referer="https://auth.openai.com/email-verification",
+        include_high_entropy=include_high_entropy,
     )
     logger.info("[登录] 复用当前 challenge 重发邮箱 OTP")
     resp = session.post(url, headers=headers, allow_redirects=False)
@@ -1224,6 +1551,7 @@ def _login_otp_follow_send(session, continue_url: str, *, include_high_entropy: 
     url = str(continue_url or "")
     if url.startswith("/"):
         url = urljoin("https://auth.openai.com", url)
+    _sync_auth_page_from_urls(session, url)
     headers = session.get_auth_navigate_headers(
         referer="https://auth.openai.com/log-in/password", include_high_entropy=include_high_entropy,
     )
@@ -1232,6 +1560,7 @@ def _login_otp_follow_send(session, continue_url: str, *, include_high_entropy: 
     resp = session.get(url, headers=headers, allow_redirects=True)
     resp.raise_for_status()
     final_url = str(getattr(resp, "url", "") or "")
+    _sync_auth_page_from_response(session, resp)
     return {
         "page": {"type": "email_otp_verification", "payload": {}},
         "continue_url": final_url or "https://auth.openai.com/email-verification",
@@ -1283,6 +1612,7 @@ def request_login_otp(
 
 def verify_login_totp(
     session, result, secret: str, *, header_profile: HeaderProfile = HeaderProfile.STANDARD,
+    include_high_entropy: bool = False,
 ) -> dict:
     """密码/邮箱 OTP 后识别并完成 TOTP 校验。缺 factor_id 或缺 secret 即失败。"""
     continue_url = get_auth_continue_url(result)
@@ -1292,21 +1622,30 @@ def verify_login_totp(
     secret = str(secret or "").strip()
     if not secret:
         raise RuntimeError("进入 MFA 但账号没有 totp_secret，无法生成动态码")
-    _mfa_issue_challenge(session, factor_id, header_profile=header_profile)
+    extra_kwargs = {"include_high_entropy": True} if include_high_entropy else {}
+    _mfa_issue_challenge(session, factor_id, header_profile=header_profile, **extra_kwargs)
     code = _totp_code(secret)
     if not code:
         raise RuntimeError("无法生成 TOTP 动态码")
     logger.info("[登录] 提交 TOTP 动态码，factor_id_present=%s", bool(factor_id))
-    return _mfa_verify(session, factor_id, code, header_profile=header_profile)
+    return _mfa_verify(session, factor_id, code, header_profile=header_profile, **extra_kwargs)
 
 
-def get_mfa_enabled(session, access_token: str) -> bool:
+def get_mfa_enabled(
+    session, access_token: str, *, include_high_entropy: bool = False,
+) -> bool:
     """读取服务端 MFA 状态。仅接受布尔 true/false；其他类型/缺失/解析失败 raise 未知。"""
     token = str(access_token or "").strip()
     if not token:
         raise RuntimeError("查询 MFA 状态缺少 access_token")
     url = "https://chatgpt.com/backend-api/accounts/mfa_info"
-    headers = session.get_chatgpt_headers(referer="https://chatgpt.com/")
+    headers = session.get_chatgpt_headers(
+        referer="https://chatgpt.com/",
+        include_high_entropy=include_high_entropy,
+        content_type=None,
+    )
+    headers.pop("content-type", None)
+    headers.pop("Content-Type", None)
     headers["authorization"] = f"Bearer {token}"
     headers["oai-device-id"] = session.device_id
     headers["oai-language"] = session.navigator_language()

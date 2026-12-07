@@ -93,7 +93,7 @@ node --version
 - Python 时区数据由依赖 `tzdata` 提供，Windows 同样需要安装。SDK Date/Intl 使用冻结的 IANA 时区并按实际日期计算夏令时，不用宿主时区或当天静态长名冒充其它日期。
 - 保留 `core/openai/auth/sentinel/sdk.js` 与 `core/openai/auth/sentinel/sentinel-runner.js`。每个单 flow 使用一个短生命周期 Node 宿主完成同 VM 的 requirements/solve，HTTP challenge 仍由 Python 当前会话发起；可通过 `NODE_EXECUTABLE` 指定 Node 程序。OSS 的 QuickJS 文件名不表示本项目需要另装 QuickJS 引擎。
 - SDK 消息通过内存中的 stdin/stdout 交互，原始输出、challenge、指纹和 token 不进入诊断日志或临时 JSON；失败不回退手工 requirements 或旧 runner。主 token 与当前上下文绑定，PoW/SO 要求读取本次 challenge。
-- 测试 WebUI 使用 5100，生产保持 5000。本轮真实初始化、SDK challenge 和一条新号密码／OTP／资料／最终会话／同步 2FA 已通过；受控失败边界与历史出口故障另列，不承诺所有路由成功。实际通过范围见 `docs/protocol-registration-flow-diff.md` 4.5.5。
+- 测试 WebUI 使用 5100，生产保持 5000。注册主链、2FA 分支和验证范围见 [密码注册链路总结](doc/registration-password-flow-summary.md)和 [2FA 链路总结](doc/registration-2fa-flow-summary.md)。
 
 
 ### 密钥配置（.env）
@@ -362,6 +362,8 @@ npm run dev -- --host 127.0.0.1 --port 5173
 
 Vite 将 `/api/*`、`/login`、`/logout` 与 `/favicon.svg` 转发至 `5100`；访问 `http://127.0.0.1:5173/login` 登录后可在 Vite 地址使用热更新控制台。
 
+账号管理页可补录或覆盖本地 ChatGPT 登录密码和 2FA 密钥。直接调用 `POST /api/accounts/<id>/password` 或 `POST /api/accounts/<id>/totp-secret` 时，首次补录传 `mode: "add"`，覆盖传 `mode: "replace"` 和 `expected_version`。版本取自账号列表的 `password_version` 或 `totp_version`。前置条件缺失或无效返回 HTTP 400。凭据状态变化或自动 2FA 任务处于排队、运行状态时，相应写入返回 HTTP 409。遇到冲突先刷新账号状态，再重新确认操作。
+
 
 脚本默认启动 `http://127.0.0.1:5000`，日志写入 `logs/webui.log`，PID 写入 `run/webui.pid`。
 
@@ -495,10 +497,11 @@ REGISTER_PASSWORD = "你的固定密码"
 
 保存位置：
 
-- 账号 `extra_json.registration_password`（设置密码成功后立即保存；完整注册前作为中间凭据，不计完整账号）
+- 首次提交设密前按邮箱保存候选密码。设密被拒或结果未知时保留该值，同一邮箱的后续注册尝试复用它。
+- 服务端确认设密成功后，立即将密码保存到 `extra_json.registration_password`。若后续任务进入已有账号登录分支且没有已确认密码，可按该分支的验密规则尝试候选密码，验密成功并保存账号时将其保存为正式密码。仅有中间凭据的记录不计入完整账号。
 - 批次归档 `accounts/YYYYMMDD-.../注册成功账号.json` 的 `extra.registration_password`
 
-密码候选值在提交设置请求前会以明文记入注册日志。不要公开或转发该日志；OTP、TOTP secret、Cookie、Bearer token 不应记录。
+首次保存候选密码后，提交设置请求前会以明文将该值记入注册日志。不要公开或转发该日志。OTP、TOTP secret、Cookie、Bearer token 不应记录。
 
 注意：账号表里的 `password` 字段仍用于 Outlook 邮箱素材密码，不会被 OpenAI 注册密码覆盖。
 
