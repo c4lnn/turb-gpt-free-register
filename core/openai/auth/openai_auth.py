@@ -125,6 +125,7 @@ def _build_auth_headers(
     content_type: str | None = "application/json",
     auth_page: str | None = None,
     pass_default_header_profile: bool = False,
+    include_trace: bool = True,
 ) -> dict:
     """Construct Auth JSON headers while preserving compatibility with minimal session stubs."""
     getter = session.get_auth_headers
@@ -135,6 +136,8 @@ def _build_auth_headers(
         kwargs["accept"] = accept
     if include_high_entropy and _accepts_kwarg(getter, "include_high_entropy"):
         kwargs["include_high_entropy"] = True
+    if not include_trace:
+        kwargs["include_trace"] = False
     ap = _resolve_auth_page(session) if auth_page is None else str(auth_page or "").strip()
     if ap and _accepts_kwarg(getter, "auth_page"):
         kwargs["auth_page"] = ap
@@ -919,6 +922,8 @@ def _step_from_page_type(page_type: str) -> str:
         return "password"
     if pt in ("about_you", "about-you"):
         return "profile"
+    if pt == "workspace":
+        return "workspace"
     if pt == "external_url":
         return "callback"
     return "unknown"
@@ -932,6 +937,8 @@ def _step_from_continue_url(continue_url: str) -> str:
     if host and host not in _AUTH_HOSTS:
         return "unknown"
     low_path = path.lower()
+    if low_path.rstrip("/") == "/workspace":
+        return "workspace" if _is_auth_workspace_url(cu) else "unknown"
     if "/mfa-challenge/" in low_path:
         return "totp"
     if ("/email-verification" in low_path
@@ -942,7 +949,7 @@ def _step_from_continue_url(continue_url: str) -> str:
         return "password"
     if "/about-you" in low_path:
         return "profile"
-    if host == "chatgpt.com" or "/authorize/continue" in low_path or "/workspace" in low_path:
+    if host == "chatgpt.com" or "/authorize/continue" in low_path:
         return "callback"
     return "unknown"
 
@@ -1006,6 +1013,65 @@ def read_session_cookie_values(session, cookie_name: str) -> list[str]:
     return values
 
 
+def select_personal_workspace_id(workspaces) -> str:
+    """从有类型候选中选择唯一有效个人工作区；缺失或歧义均失败。"""
+    ids = set()
+    if isinstance(workspaces, list):
+        for workspace in workspaces:
+            if not isinstance(workspace, dict) or workspace.get("kind") != "personal":
+                continue
+            wid = workspace.get("id")
+            if isinstance(wid, str) and wid.strip():
+                ids.add(wid.strip())
+    if len(ids) != 1:
+        raise ValueError("无法确定唯一有效的个人工作区 ID")
+    return next(iter(ids))
+
+
+def extract_personal_workspace_id(session) -> str:
+    """仅从当前认证 Cookie 的有类型 workspaces 候选选择个人工作区。"""
+    workspaces = []
+    for raw in read_session_cookie_values(session, "oai-client-auth-session"):
+        for segment in raw.split(".")[:2]:
+            candidates = decode_jwt_segment(segment).get("workspaces")
+            if isinstance(candidates, list):
+                workspaces.extend(candidates)
+    return select_personal_workspace_id(workspaces)
+
+
+def _validated_auth_url(url: str):
+    """将相对地址按 Auth 根解析；拒绝非 HTTPS、凭据和非标准端口。"""
+    try:
+        parsed = urlparse(urljoin("https://auth.openai.com", url))
+        if (parsed.scheme != "https" or parsed.username is not None
+                or parsed.password is not None or parsed.port not in (None, 443)):
+            return None
+        return parsed
+    except ValueError:
+        return None
+
+
+def _is_auth_workspace_url(url: str) -> bool:
+    parsed = _validated_auth_url(url)
+    return bool(parsed and parsed.hostname == "auth.openai.com"
+                and parsed.path.lower().rstrip("/") == "/workspace")
+
+
+def _is_personal_workspace_next_url(url: str) -> bool:
+    parsed = _validated_auth_url(url)
+    if parsed is None:
+        return False
+    path = parsed.path.lower().rstrip("/")
+    if parsed.hostname == "auth.openai.com":
+        return path in ("/authorize/continue", "/api/accounts/authorize/continue")
+    if parsed.hostname == "chatgpt.com":
+        return not any(token in path for token in (
+            "/workspace", "/consent", "/sign-in-with-chatgpt/", "/password",
+            "/email-verification", "/email-otp", "/mfa-challenge", "/about-you",
+        ))
+    return False
+
+
 def _extract_workspace_id_from_cookie(session) -> str:
     for raw in read_session_cookie_values(session, "oai-client-auth-session"):
         for seg in raw.split(".")[:2]:
@@ -1056,17 +1122,21 @@ def select_workspace_continue_url(
     workspace_id: str,
     *,
     referer: str = "https://auth.openai.com/",
-    include_high_entropy: bool = False,
+    require_personal: bool = False,
 ) -> str:
-    """提交工作区选择请求，返回相对 https://auth.openai.com 补全后的下一跳 URL。"""
+    """提交工作区选择；个人模式使用本次 Sentinel 凭据并严格校验下一跳。"""
     wid = str(workspace_id or "").strip()
     if not wid:
         raise ValueError("workspace_id 为空，无法选择工作区")
 
     url = "https://auth.openai.com/api/accounts/workspace/select"
-    headers = _build_auth_headers(
-        session, referer=referer, include_high_entropy=include_high_entropy,
-    )
+    headers = _build_auth_headers(session, referer=referer)
+    if require_personal:
+        sentinel_resp = request_sentinel_token(session, "authorize_continue")
+        sentinel_header, _ = build_sentinel_header(
+            session, sentinel_resp, "authorize_continue", consume_so=False,
+        )
+        attach_sentinel_credentials(headers, sentinel_header)
     resp = session.post(
         url, headers=headers, data=json.dumps({"workspace_id": wid}), allow_redirects=False,
     )
@@ -1099,6 +1169,8 @@ def select_workspace_continue_url(
     if not next_url:
         raise RuntimeError(f"workspace/select 响应缺少下一跳地址: status={status}")
     resolved_url = urljoin("https://auth.openai.com", next_url)
+    if require_personal and not _is_personal_workspace_next_url(resolved_url):
+        raise RuntimeError("workspace/select 返回无效的个人工作区下一跳地址")
     _sync_auth_page_from_urls(session, resolved_url)
     return resolved_url
 
@@ -1106,7 +1178,7 @@ def select_workspace_continue_url(
 def get_auth_step(result) -> str:
     """从 auth step 响应判定下一步认证因子，并校验 host/path 与证据冲突。
 
-    返回 password/otp/totp/profile/callback/unknown；page.type 与 continue_url
+    返回 password/otp/totp/profile/workspace/callback/unknown；page.type 与 continue_url
     都明确但指向不同因子时判 unknown（证据冲突），不猜测。
     """
     if not isinstance(result, dict):
@@ -1124,6 +1196,12 @@ def get_auth_step(result) -> str:
 
     page_step = _step_from_page_type(page_type)
     url_step = _step_from_continue_url(continue_url)
+    if continue_url:
+        _, path = _url_host_path(continue_url)
+        if path.lower().rstrip("/") == "/workspace" and url_step != "workspace":
+            return "unknown"
+    if page_step == "workspace" and continue_url and url_step != "workspace":
+        return "unknown"
     if page_step != "unknown" and url_step != "unknown" and page_step != url_step:
         return "unknown"
     return page_step if page_step != "unknown" else url_step
@@ -1279,6 +1357,14 @@ def _classify_authorize_probe(data: dict, *, strict: bool = False) -> dict:
     mode = str(payload.get("email_verification_mode") or "").strip().lower()
     continue_url = get_auth_continue_url(data)
     low_url = continue_url.lower()
+    auth_step = get_auth_step(data)
+    if auth_step == "workspace":
+        return {
+            **data,
+            **_registration_state("existing", "workspace", page, continue_url, "authorize_continue"),
+        }
+    if strict and auth_step == "unknown":
+        return _registration_state("existing", "unknown", page, continue_url, "authorize_continue")
 
     if page_type == "create_account_password" or "/create-account/password" in low_url:
         kind, step, otp_delivery_required = "new_password", "password", False
@@ -1383,8 +1469,12 @@ def _build_login_auth_headers(
     include_high_entropy: bool = False,
     accept: str | None = None,
     content_type: str | None = "application/json",
+    include_trace: bool = True,
 ) -> dict:
     """Construct auth headers for login/MFA calls while preserving stub compatibility."""
+    extra_kwargs = {}
+    if not include_trace:
+        extra_kwargs["include_trace"] = False
     return _build_auth_headers(
         session,
         referer="https://auth.openai.com/",
@@ -1393,6 +1483,7 @@ def _build_login_auth_headers(
         accept=accept,
         content_type=content_type,
         pass_default_header_profile=True,
+        **extra_kwargs,
     )
 
 
@@ -1412,6 +1503,7 @@ def send_passwordless_otp(
         include_high_entropy=include_high_entropy,
         accept="*/*",
         content_type=None,
+        include_trace=False,
     )
     attach_sentinel_credentials(headers, sentinel_header)
     resp = session.post(

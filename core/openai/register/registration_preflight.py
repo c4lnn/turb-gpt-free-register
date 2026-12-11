@@ -61,6 +61,11 @@ def registration_preflight(session) -> None:
     if fields is not None:
         validate_session_geo(session, fields)
 
+    initialize_server_device(session)
+
+
+def initialize_server_device(session) -> None:
+    """仅通过有界 CSRF warmup 获取并绑定服务端设备 Cookie，不探测地域。"""
     headers = session.get_chatgpt_navigate_headers(referer="", user_initiated=False)
     headers.update({
         "accept": "application/json",
@@ -101,4 +106,4 @@ def registration_preflight(session) -> None:
     raise RuntimeError(f"注册初始化失败：{attempts} 次 warmup 后仍无有效服务端 oai-did")
 
 
-__all__ = ["registration_preflight"]
+__all__ = ["initialize_server_device", "registration_preflight"]

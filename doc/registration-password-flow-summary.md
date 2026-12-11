@@ -6,6 +6,7 @@
 
 - 正常分支从正式 CSRF 到 callback 落地或取得 `accessToken`。正式 CSRF 指后续 signin 消费其 `csrfToken` 的那次请求。设备 warmup、trace、providers、入口页与登录后初始化不纳入主链。密码注册对照省略设置密码前的首次发码。
 - 样本分别为 `captures/register-password(全新号).json`（首次设密注册）、`captures/register-password-2fa(auth侧设过密码).json`（已设密续建，快路径见 [2FA 链路总结](registration-2fa-flow-summary.md)）和 `captures/login-password-2fa.json`（已有账号密码 + TOTP 登录）。下文数字为各自 NetLog 的 `source.id`，同一重定向链可能共享 ID，使用路径区分各跳。三份样本独立取证。
+- 个人选区登录的补充头部证据来自 `captures/login-password-2fa-workspace.json`，范围为正式 CSRF `4371` → signin `4379` 至 `5582` callback/首页；本文只补充引用 `4394/5582` 的导航字段，流程见 [2FA 链路总结](registration-2fa-flow-summary.md#五已有账号登录的个人工作区)，不与其他样本拼接。
 - POST 请求体从 NetLog 的 `SSL_SOCKET_BYTES_SENT` 原始发送字节还原，按连接和 HTTP/2 流关联到出站请求，并核对长度。请求头、载荷和响应均按各自样本取证。
 - Cookie、凭据、设备和会话标识及动态 query 值均脱敏，仅记录字段、固定枚举和内容匹配结论。
 
@@ -13,13 +14,13 @@
 
 | 阶段 | 新号 NetLog | 已设密续建 NetLog | 已有账号登录 NetLog | 本地位置 |
 | --- | --- | --- | --- | --- |
-| 正式 CSRF → signin | `18411 → 18420` | `7402 → 7411` | `8929 → 8947` | `registration_flow.py:538–548` |
-| `/oauth/authorize` → `/email-verification` | `18425` | `7418` | `8952` | `registration_flow.py:553–560`、`openai_auth.py:492–541` |
-| 首次 `client_auth_session_dump` | `18673`，`passwordless_signup` | `7696`，`passwordless_login` | `9203`，`passwordless_login` | `registration_flow.py:216–248` |
-| 设置或验证密码 | `18860 user/register` | `8004 password/verify`，响应 `post_signup` | `9465 password/verify`，响应 `mfa_challenge` | `registration_flow.py:583–616, 617–666` |
-| 邮件 OTP | `18900 email-otp/send` → `/email-verification`，`19226 email-otp/validate` | `7761 passwordless/send-otp`，`8108 email-otp/validate`；发码早于 `8004` | `9252 passwordless/send-otp` 早于 `9465`，随后走 TOTP | `registration_flow.py:291–315, 608–613, 631–716` |
-| 资料建号或 TOTP | `19336 create_account` | `8237 create_account` | `9580 mfa/issue_challenge` → `9673 mfa/verify` | `registration_flow.py:717–748` |
-| `/api/auth/callback/openai` → `/` | `19353` | `8251` | `9680` | `registration_flow.py:750–754`、`account_export.py:222–310` |
+| 正式 CSRF → signin | `18411 → 18420` | `7402 → 7411` | `8929 → 8947` | `registration_flow.py:440–449` |
+| `/oauth/authorize` → `/email-verification` | `18425` | `7418` | `8952` | `registration_flow.py:452–461`、`openai_auth.py:479–541` |
+| 首次 `client_auth_session_dump` | `18673`，`passwordless_signup` | `7696`，`passwordless_login` | `9203`，`passwordless_login` | `registration_flow.py:147–183` |
+| 设置或验证密码 | `18860 user/register` | `8004 password/verify`，响应 `post_signup` | `9465 password/verify`，响应 `mfa_challenge` | `registration_flow.py:484–524`、`existing_login.py:93–127` |
+| 邮件 OTP | `18900 email-otp/send` → `/email-verification`，`19226 email-otp/validate` | `7761 passwordless/send-otp`，`8108 email-otp/validate`；发码早于 `8004` | `9252 passwordless/send-otp` 早于 `9465`，随后走 TOTP | `registration_flow.py:233–264, 516–524`、`existing_login.py:93–164` |
+| 资料建号或 TOTP | `19336 create_account` | `8237 create_account` | `9580 mfa/issue_challenge` → `9673 mfa/verify` | `registration_flow.py:584–606`、`existing_login.py:165–171` |
+| `/api/auth/callback/openai` → `/` | `19353` | `8251` | `9680` | `registration_flow.py:72–97`、`account_export.py:224–406` |
 
 三个 callback 落地页均记录了含 `accessToken` 的响应。新号和已有账号登录样本未记录独立 session GET。续建样本内 `9475` 是快路径 2FA 所用 session 的辅助来源，详见 [2FA 链路总结](registration-2fa-flow-summary.md)。续建与已有登录的浏览器样本都先发了 passwordless OTP，本地有可用密码时优先验密，分支条件见 §4.6。
 
@@ -31,7 +32,7 @@
 
 | 字段 | fetch（CSRF / signin / Auth JSON / Sentinel） | Auth 导航 | 通用 |
 | --- | --- | --- | --- |
-| `accept` | 通常 `*/*`；Auth JSON 默认 `application/json`，个别调用覆盖 | HTML 类型列表 | — |
+| `accept` | 通常 `*/*`；Auth JSON 默认 `application/json`，个别调用覆盖 | 含 `image/jxl` 的完整导航列表，见下文 | — |
 | `content-type` | 按场景设置 JSON、表单或纯文本；值为 `None` 时省略 | 不带 | — |
 | `origin` | 按目标域 | 不带 | — |
 | `referer` | 调用方传入 | 调用方传入 | — |
@@ -44,16 +45,19 @@
 | `cache-control` / `pragma` | 仅 `no_cache=True` 时 `no-cache` | 不带 | — |
 | UA、`accept-language`、低熵 CH | ✓ | ✓ | ✓ |
 | 六项高熵 CH | 按开关 | 按开关 | 按开关 |
-| trace / Datadog / invocation / document ID | 仅 Auth JSON（不含 `client_auth_session_dump`） | 不带 | 不带 |
+| trace / Datadog | 常规 Auth JSON；`passwordless/send-otp` 与 dump 不带 | 不带 | 不带 |
+| invocation / document ID | Auth JSON，包括 `passwordless/send-otp`；dump 不带 | 不带 | 不带 |
 | `openai-auth-page` | Auth JSON 与 `client_auth_session_dump`（`session.auth_page` 非空时） | 不带 | 不带 |
 | Sentinel 凭据 | 按请求附加 | 不带 | 不带 |
 
+Auth 和 ChatGPT 的共享文档导航 `Accept` 为 `text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7`。使用该模板的预热、查活、2FA 与 Codex 导航继承同一列表；fetch 保持各端点原有内容协商（`core/openai/transport/session.py:745–762, 879–903`）。
+
 | 字段组 | 本地构造职责 |
 | --- | --- |
-| UA、语言与 Client Hints | [`BrowserSession`](../core/openai/transport/session.py#L543) 从当前画像取值，低熵按字段保留回退，高熵显式开启时要求六项齐全（[`_attach_high_entropy_client_hints()`](../core/openai/transport/session.py#L759)）。[注册编排](../core/openai/register/registration_flow.py#L538) 自正式 CSRF 开启并传至各业务分支、callback 各跳、最终 session 和同会话 2FA。预热和共享消费者各按自己的开关，Sentinel `/req` 不带高熵。 |
-| 内容协商、来源与 Fetch Metadata | [fetch 和导航模板](../core/openai/transport/session.py#L678-L757) 组合场景参数。fetch 保留调用方 Referer，可选 `Origin`、`Content-Type` 与成对 no-cache；导航省略空 Referer，按目标和来源计算 site，用户触发时发送 `Sec-Fetch-User`。正式 CSRF 与 signin 共享由 [`chatgpt_auth.py`](../core/openai/auth/chatgpt_auth.py#L21-L31) 构造的登录 Referer。 |
+| UA、语言与 Client Hints | [`BrowserSession`](../core/openai/transport/session.py#L546) 从当前画像取值，低熵按字段保留回退，高熵显式开启时要求六项齐全。[注册编排](../core/openai/register/registration_flow.py#L442) 自正式 CSRF 开启并传至各业务分支、callback 各跳、最终 session 和同会话 2FA。`POST /api/accounts/workspace/select` 固定省略六项高熵，保留当前画像适用的低熵头，不改变后续请求策略（[`select_workspace_continue_url()`](../core/openai/auth/openai_auth.py#L1120)）。预热和共享消费者各按自己的开关，Sentinel `/req` 不带高熵。 |
+| 内容协商、来源与 Fetch Metadata | [fetch 和导航模板](../core/openai/transport/session.py#L680) 组合场景参数。fetch 保留调用方 Referer，可选 `Origin`、`Content-Type` 与成对 no-cache；导航省略空 Referer，按目标和来源计算 site，`Sec-Fetch-User` 按调用入口的发送策略选择，不检测本地点击。正式 CSRF 与 signin 共享由 [`chatgpt_auth.py`](../core/openai/auth/chatgpt_auth.py#L21-L31) 构造的登录 Referer。 |
 | `Priority` | [标准 fetch 与导航模板](../core/openai/transport/session.py#L727-L757) 分别选择 `u=1, i` 和 `u=0, i`，场景可关闭。三个 NetLog 的正式 CSRF/signin、Auth 业务 fetch 与已发出的 Sentinel `/req` 记录 `u=1, i`。authorize、`18900` 发码导航、callback 和落地 GET 记录 `u=0, i`。 |
-| Auth 动态上下文 | [`openai_auth.py`](../core/openai/auth/openai_auth.py#L47-L105) 从落页 URL、重定向与 `continue_url` 同步非空 `auth_page`，由 [Auth 头构造器](../core/openai/transport/session.py#L835-L871) 按条件附加。Auth JSON 另加请求级 RUM/trace/invocation 和当前 document-navigation ID，[dump](../core/openai/transport/session.py#L835-L853) 省略这些关联头及 `Content-Type`、`Origin`。 |
+| Auth 动态上下文 | [`openai_auth.py`](../core/openai/auth/openai_auth.py#L47-L105) 从落页 URL、重定向与 `continue_url` 同步非空 `auth_page`，由 [Auth 头构造器](../core/openai/transport/session.py#L860) 按条件附加。Auth JSON 生成请求级 invocation 和读取当前 document-navigation ID；诊断 trace 默认开启，`passwordless/send-otp` 显式关闭且不生成 trace 随机值、不改写会话 trace 字段。dump 省略这些关联头及 `Content-Type`、`Origin`。 |
 | Sentinel 凭据 | [`attach_sentinel_credentials()`](../core/openai/transport/session.py#L43-L49) 仅附加调用方已验证并选择发送的凭据，SO 取决于当前 challenge 和消费者合同。 |
 | Cookie 与传输层 | [wreq 会话](../core/infra/wreq_session.py#L94) 管理原生 Jar 和实发报文的 `Accept-Encoding`、`Content-Length` 及 HTTP/2 伪头等字段。Cookie 由 Jar 按目标匹配，业务端不显式补 `Host`、`Connection` 或 Cookie。 |
 
@@ -74,13 +78,14 @@
 | 10 | email-otp/validate | `https://auth.openai.com/` | same-origin | — | `u=1, i` | 6 | 主凭据 + SO |
 | 11 | Sentinel `/req` | 同 #5 | same-origin | — | `u=1, i` | **0** | — |
 | 12 | create_account | `https://auth.openai.com/` | same-origin | — | `u=1, i` | 6 | 主凭据 + SO |
-| 13 | callback | `https://auth.openai.com/` | cross-site | 新号无，`existing` 首跳可带 | `u=0, i` | 6 | — |
-| 14 | 首页 | 沿回调来源 | 按目标重新计算 | — | `u=0, i` | 6 | — |
+| 13 | callback | `https://auth.openai.com/` | cross-site | 新号 `?1`，`existing` 首跳可带 | `u=0, i` | 6 | — |
+| 14 | 首页 | `https://auth.openai.com/` | 按目标重新计算 | 新号同一 HTTP 重定向链为 `?1`，其他入口无 | `u=0, i` | 6 | — |
 | — | `/api/auth/session` | `https://chatgpt.com/` | same-origin | — | `u=1, i` | 6 | — |
 
 说明：
 
-- 正式 CSRF 和 signin 使用成对的 `Cache-Control` / `Pragma: no-cache`。三个样本均记录这两个字段。新号 `18425` 未带 `Sec-Fetch-User`，`18900` 发码及落页带 `?1`。浏览器 `19353` 的 callback 和首页都带 `?1`，本地新号显式关闭，`existing` 仅允许首跳带（`registration_flow.py:750–754`、`account_export.py:222–310`）。
+- 正式 CSRF 和 signin 使用成对的 `Cache-Control` / `Pragma: no-cache`。三个样本均记录这两个字段。新号 `18425` 未带 `Sec-Fetch-User`，`18900` 发码及落页带 `?1`。浏览器 `19353` 的 callback 和首页都带 `?1`。本地 `new_password` 与 `new_passwordless` 从初始回调起沿同一次 301/302/303/307/308 重定向链发送 `?1`，不要求点击检测；捕获直接支持 callback / 首页两跳，不证明额外 Auth 中转跳已被捕获。`existing`（含获准续建）、查活和 2FA 慢路径仍仅首跳按入口决定，后续跳关闭。到达 `/workspace` HTTP 200 并经选区 POST 取得新地址后，原链结束，选区及其后新导航均不继承该头；session fetch 也不携带。不增加请求或强制补发首页（`registration_flow.py:72–98, 602–607`、`account_export.py:224`）。
+- 注册入口三类账号、获准续建及选区后的回调导航均固定使用 Auth 根 `Referer`，只在服务端实际返回重定向时访问首页。回调内选区 POST 保留自己的页面来源，session fetch 使用 ChatGPT 根来源；查活与 2FA 慢路径仍由各自入口传入来源（`core/openai/register/registration_flow.py:72–98`、`core/openai/account/account_export.py:254–303, 318–338`）。
 - 三个样本所列业务请求均带六项高熵 CH，记录 HTTP/2 出站头的 Sentinel `/req` 均为零项。值取本地冻结画像，捕获只能支持其各自字段集合和观察值。
 - 新号只列内容匹配的 Sentinel 配对。`18836 → 18860`（`username_password_create`）仅见主凭据，`19158 → 19226`（`email_otp_validate`）和 `19315 → 19336`（`oauth_create_account`）另见 SO 头。`so.required` 等响应元数据不构成 SO token。
 
@@ -101,7 +106,8 @@
 | callback | query | `code`、`scope`、`state` | 业务响应的 `continue_url` |
 
 - signin 表单以新号 `18420`、续建 `7411`、已有账号登录 `8947` 的实际载荷为据，三次的 `csrfToken` 分别匹配各自的正式 CSRF 响应。
-- 新号 `18860`、`19226`、`19336` 的 JSON 分别记录 `password, username`、`code`、`name, birthdate`，紧凑序列化与本地键序对应（`openai_auth.py:686–721, 768–798, 833–879`）。续建 `8004`、`8108`、`8237` 分别记录 `password`、`code`、`name, birthdate`。
+- 新号 `18860`、`19226`、`19336` 的 JSON 分别记录 `password, username`、`code`、`name, birthdate`，字段集合及键序与本地构造对应。续建 `8004`、`8108`、`8237` 分别记录 `password`、`code`、`name, birthdate`。
+- 本地 `user/register` 显式使用 `separators=(",", ":")` 紧凑序列化；`email-otp/validate` 和 `create_account` 使用默认 `json.dumps()`，包含默认空白。因此序列化格式并未完全对齐，字段和键序对应不代表请求体字节一致（`openai_auth.py:691, 798, 862–865`）。
 - 已有账号登录 `9465` 发送 `password`。`9580 mfa/issue_challenge` 发送 `id`、`type`、`force_fresh_challenge`，`9673 mfa/verify` 发送 `id`、`type`、`code`。两个 MFA 请求复用同一 `id`，`type` 均为 `totp`。本地构造见 `openai_auth.py:1438–1528, 1615–1633`。
 
 ### 3.2 跨请求传递
@@ -126,7 +132,7 @@
 - 新的 UUID `x-access-flow-invocation-id`。
 - 当前的 `x-openai-document-navigation-id`。
 
-Sentinel `/req`、文档导航和 dump 不带这些关联头。`passwordless/send-otp` 捕获与本地的 RUM 差异见 §4.1。
+Sentinel `/req`、文档导航和 dump 不带这些关联头。`passwordless/send-otp` 仅保留 invocation 与当前 document-navigation ID，不生成或发送 `traceparent`、`tracestate` 和任何 `x-datadog-*`；前后常规 Auth 请求仍按默认策略生成 trace。对应捕获见 §4.1。
 
 ## 四、分歧与对齐
 
@@ -138,15 +144,18 @@ Sentinel `/req`、文档导航和 dump 不带这些关联头。`passwordless/sen
 | --- | --- | --- | --- | --- |
 | 正式 CSRF / signin | Referer、缓存、Origin | 新号 `18411/18420`、续建 `7402/7411`、登录 `8929/8947` 共用 `/auth/login_with`，两个禁缓存头齐全。所有 signin 均带 ChatGPT Origin | `chatgpt_auth.py:21–31, 90–132, 149–203`、`session.py:789–817` | 字段对应。动态值只按同次会话核对 |
 | Auth JSON 和 Sentinel `/req` | Origin、Referer | 新号 `18860/19226/19336` 带 Auth 同源 Origin、根路径 Referer。三个配对的 `/req`（`18836/19158/19315`）带 Sentinel Origin 和 frame Referer | `session.py:855–871, 899–907`。OSS `_common_headers()` 只在提供的目标跨源时发 Origin（`协议/auth_flow.py:1759–1762`） | 本地按用途构造 Origin，浏览器捕获与 OSS 静态源码分别列证 |
-| `client_auth_session_dump` | `Accept`、RUM/trace 与来源字段 | `18673`、`7696`、`9203` 都带 `Accept: */*`、六项高熵、`Priority: u=1, i` 和 `openai-auth-page`。均无 `Origin`、`Content-Type`、RUM、invocation 或 document-navigation ID | `session.py:835–853`，`openai_auth.py:1196–1223` | 字段集合对应 |
-| `passwordless/send-otp` | `Content-Type`、关联头 | `7761`、`9252` 带同源 `Origin`、`openai-auth-page`、invocation/document-navigation ID、高熵 CH，均无 `Content-Type` 和 Datadog / W3C trace | `openai_auth.py:1401–1423` 使用空请求体、`Accept: */*` 及通用 Auth 头，所以仍构造 Datadog / W3C trace | 记录现行差异，线上影响未验证 |
+| `client_auth_session_dump` | `Accept`、RUM/trace 与来源字段 | `18673`、`7696`、`9203` 都带 `Accept: */*`、六项高熵、`Priority: u=1, i` 和 `openai-auth-page`。均无 `Origin`、`Content-Type`、RUM、invocation 或 document-navigation ID | `session.py:838–856`，`openai_auth.py:1268–1297` | 字段集合对应 |
+| `passwordless/send-otp` | `Content-Type`、诊断 trace 与关联 ID | `7761`、`9252` 带同源 `Origin`、`openai-auth-page`、invocation/document-navigation ID、高熵 CH，均无 `Content-Type` 和 Datadog / W3C trace | `openai_auth.py:1500–1507` 使用空请求体、`Accept: */*` 和 `include_trace=False`；`session.py:605–616, 860–877` 保留请求 invocation 和当前文档 ID，省略诊断 trace；非空 `auth_page` 及六项高熵不变 | 本地构造的相关字段集合对应捕获；随机值来源一致性无法判断，线上接受情况未实测 |
+| 文档导航 | `Accept` | 全新号 `18425/18900/19353`、续建 `7418/8251`、登录 `8952/9680`、个人选区登录 `4394/5582` 均在 XML 与 AVIF 之间记录 `image/jxl`，完整列表见 §2.1 | `core/openai/transport/session.py:749–752` 的共享导航列表包含该值 | 媒体类型、顺序和权重对应所列捕获；不改变画像或增加请求 |
+| 注册 callback / 首页 | `Referer` | 全新号 `19353`、续建 `8251`、登录 `9680`、个人选区登录 `5582` 的两跳均为 Auth 根路径 | `core/openai/register/registration_flow.py:72–98` 固定根来源，共享回调逐跳保留入口值 | 注册入口统一根来源；额外 Auth 中转及回调内选区为本地契约，不声称这些样本均覆盖 |
+| 续建辅助 `GET /api/auth/session` | `Cache-Control`、`Pragma`、`x-openai-target-path`、`x-openai-target-route` | `9475` 前两项均为 `no-cache`，后两项均为 `/api/auth/session`；属于 callback 之后的辅助来源，首个匹配鉴权消费者为 `9931 mfa_info` | `core/openai/account/account_export.py:318–338`、`core/openai/transport/session.py:784–792, 930–952` 未显式构造这四项，自动 target 规则不覆盖 `/api/auth/*` | 本次保留差异，不改 session 流程，不补入其他样本主链；源码构造不等于本地实发或线上接受证明 |
 | 业务 fetch 与文档导航 | UA、低熵 / 高熵 CH、语言 | 上述 Chrome 158 三样本关键主链为 Windows、`zh-CN,zh;q=0.9`。2FA 后端的宿主头另见 [2FA 链路总结](registration-2fa-flow-summary.md) | `session.py:543–567, 759–777` 使用当前会话的 Chrome/macOS 和语言画像 | 字段集合核对与画像值分开。浏览器画像内部选择、JS 时区与 TLS 指纹无法由 HTTP 头判同 |
 
 ### 4.2 请求序列
 
-- 新号 `18425 → 18673 → 18860` 没有 `GET /create-account/password`。本地首次提交设密前按邮箱保存候选密码，同邮箱后续尝试复用该值。设密仅由直接返回的 HTTP 200 JSON 对象且正文未声明业务失败确认。确认密码落库后才推进 OTP 或建档。连接建立失败且所有尝试均确认未发送时，可按预算整轮重试。明确拒绝或结果未知时保留候选密码，按失败类别结束任务。OSS `register_password()` 仍尝试密码页 GET。[注册设密实现](../core/openai/register/registration_flow.py#L575)
+- 新号 `18425 → 18673 → 18860` 没有 `GET /create-account/password`。本地首次提交设密前按邮箱保存候选密码，同邮箱后续尝试复用该值。设密仅由直接返回的 HTTP 200 JSON 对象且正文未声明业务失败确认。确认密码落库后才推进 OTP 或建档。连接建立失败且所有尝试均确认未发送时，可按预算整轮重试。明确拒绝或结果未知时保留候选密码，按失败类别结束任务。OSS `register_password()` 仍尝试密码页 GET。[注册设密实现](../core/openai/register/registration_flow.py#L484)
 - `passwordless/send-otp` 在已设密续建 `7761` 和已有账号登录 `9252` 有独立记录。本地仅在 `existing` 的待发码条件调用。
-- 本地只启动一次应用层 OAuth 回调导航。回调失败即结束收尾。回调成功后独立读取同一会话的 `GET /api/auth/session`，最多尝试 5 次，拿到 `accessToken` 即按配置进入同会话 2FA。传输层按单跳请求判断是否重试。收尾无需额外读取 dump。[注册收尾源码](../core/openai/register/registration_flow.py#L76-L138)
+- 本地只启动一次应用层 OAuth 回调导航。回调失败即结束收尾。回调成功后独立读取同一会话的 `GET /api/auth/session`，最多尝试 5 次，拿到 `accessToken` 即按配置进入同会话 2FA。传输层按单跳请求判断是否重试。收尾无需额外读取 dump。[注册收尾源码](../core/openai/register/registration_flow.py#L72-L97)
 
 ### 4.3 Cookie
 
@@ -177,21 +186,21 @@ Sentinel `/req`、文档导航和 dump 不带这些关联头。`passwordless/sen
 三个 NetLog 的分支索引见 §1，以下条件来自本地源码。
 
 1. **同步快速路径与 `/email-verification` 权威分类**：
-   - `get_registration_state()`（`core/openai/auth/openai_auth.py:1168`）保持纯同步 URL 分类不发网络请求：`/create-account*`、`/about-you` 直接判 `new_password`，`/log-in*` 直接判 `existing`，未知落点才进 `probe_registration_state()`。
+   - `get_registration_state()`（`core/openai/auth/openai_auth.py:1240`）保持纯同步 URL 分类不发网络请求：`/create-account*`、`/about-you` 直接判 `new_password`，`/log-in*` 直接判 `existing`，未知落点才进 `probe_registration_state()`。
    - `authorize/continue` 探测的传输异常进入整轮重试判定。HTTP 失败在 `classification_probe` 阶段以 `unknown` 结束当前任务。带 `cf-mitigated: challenge` 的 HTTP 403 使用 `classification_probe_challenge`，其他 HTTP 失败使用 `classification_probe_failed`。任务占用的未建档邮箱按 `unknown` 结算，状态为 `failed`，回池次数不变。[探测失败规则](registration-failure-outcome.md#authorizecontinue-兜底探测)
-   - 当 `registration_flow.py` 中的 `_classify_registration_entry()`（`core/openai/register/registration_flow.py:216`）命中 `classification_source == "landing_url"` 且落点含 `/email-verification` 时，显式调用 `fetch_client_auth_session_dump()`（`openai_auth.py:1196`，使用 `BrowserSession.get_auth_session_dump_headers()` `session.py:835`，含 `Accept: */*`、`Priority: u=1, i`、6 项高熵 CH、可选 `openai-auth-page`，不含 `Content-Type`/`Origin`/`x-access-flow-invocation-id`/`x-openai-document-navigation-id`/RUM）与 `classify_email_verification_session_dump()`（`openai_auth.py:1226`）：
+   - `_classify_registration_entry()`（`core/openai/register/registration_flow.py:147–183`）命中 `classification_source == "landing_url"` 且落点含 `/email-verification` 时，调用 `fetch_client_auth_session_dump()`（`openai_auth.py:1268`，使用 `BrowserSession.get_auth_session_dump_headers()`，`session.py:838–856`，含 `Accept: */*`、`Priority: u=1, i`、6 项高熵 CH、可选 `openai-auth-page`，不含 `Content-Type`/`Origin`/`x-access-flow-invocation-id`/`x-openai-document-navigation-id`/RUM）与 `classify_email_verification_session_dump()`（`openai_auth.py:1300`）：
      - `email_verification_mode == "passwordless_signup"`（且 `login_methods` 不含 `password`）→ 白板新号 `new_password`（`classification_source="client_auth_session_dump"`）。
      - `email_verification_mode == "passwordless_login"` → 已有 Auth 账号 `existing`（保留 `login_methods` 与 `passwordless_email_otp_send_pending`）。
      - 只有 HTTP 200 才读取分类 JSON 并同步 `auth_page`。201 或 302 即使携带有效分类正文也终止分类。4xx 和 5xx 保留结构化错误信号，传输层失败或 CF 挑战按 `registration-failure-outcome` 判定是否整轮重试。JSON 无法解析或缺少有效 `email_verification_mode` 时显式失败。
 
 2. **`existing` 分支密码优先、`passwordless/send-otp` 与 `post_signup` 半成品续建**：
-   - 经 `client_auth_session_dump`（`passwordless_login` 且 `login_methods` 含 `password`）或 `/log-in*` 落点进入 `existing` 时，优先使用已确认密码，没有已确认密码时可尝试本地保留的候选密码。验密前不发送 `passwordless/send-otp` 或 `email-otp/send`。候选密码只有验密成功并保存账号时才转为正式密码。[验密路由](../core/openai/register/registration_flow.py#L617)
-   - `existing` 分支可从入口状态、验密成功响应或邮箱 OTP 验证成功响应识别 `post_signup` / `onboarding`。本地尚无非空 `access_token` 时才记录续建标记。后续到达 `about_you` 时有该标记即可继续 `create_account` → callback/session，否则以 `existing_profile_unexpected` 中止。[续建条件](../core/openai/register/registration_flow.py#L207)
-   - 入口待发码且没有可用本地密码时，调用 `send_passwordless_otp()`。密码被明确拒绝后的分支还会检查错误响应是否已指向 `email-otp/send`，据此选择发码方式（`registration_flow.py:617–696`）。
+   - 经 `client_auth_session_dump`（`passwordless_login` 且 `login_methods` 含 `password`）或 `/log-in*` 落点进入 `existing` 后，在当前会话调用 `continue_existing_login()`。优先使用已确认密码，没有时可尝试候选密码；验密前不预先发码，候选密码仅在验密成功并保存账号时转为正式密码（`core/openai/auth/existing_login.py:65–140`）。
+   - 注册从入口、验密成功和 OTP 验证成功三个识别点保留 `post_signup` / `onboarding` 与本地无非空 `access_token` 的续建条件。共享函数遇到 profile 时交回注册入口，有续建标记才继续 `create_account` → callback/session，否则以 `existing_profile_unexpected` 中止（`core/openai/register/registration_flow.py:137–144`、`core/openai/auth/existing_login.py:170–171`）。
+   - 入口待发码且没有可用密码时调用 `send_passwordless_otp()`；密码明确被拒后仍按原待发码标志与错误响应的继续地址选择发码方式。明确 workspace 响应直接选择唯一有效的个人候选，不先 GET workspace 或补 dump。选区与回调的来源证据及失败边界见 [2FA 链路总结](registration-2fa-flow-summary.md#五已有账号登录的个人工作区)。
 
 3. **逐跳 `openai-auth-page` 状态同步与模块隔离**：
    - `BrowserSession`（`session.py:617–628, 835–871`）维护会话级 `auth_page`。新号 `18425` 验证页 query 与 `18673`、`18860` 的 `openai-auth-page` 匹配，`18900` 发码落页 query 与 `19226` 的同名头匹配。Auth JSON 的 `continue_url` 可继续推进本地状态。Sentinel `/req`、NextAuth 与 ChatGPT 后端头构造不附加该字段。
-   - 查活、独立 2FA 与 Codex OAuth 各自管理会话及回调策略。
+   - 注册已有账号与 2FA 慢路径复用授权后的登录及回调/session 读取，但各自建立会话、完成握手并应用入口请求头和 OTP 策略。查活与 Codex OAuth 保留自己的认证编排；新号和获准续建仍由注册入口建档。
 
 ## 五、已验证与未验证
 

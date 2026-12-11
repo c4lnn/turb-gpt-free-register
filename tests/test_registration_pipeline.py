@@ -12,6 +12,7 @@ from unittest.mock import Mock, call, patch
 import requests
 from requests.exceptions import TooManyRedirects
 
+from core.openai.account import account_export
 from core.openai.codex import codex_oauth
 from core.openai.auth import chatgpt_auth, openai_auth
 from core.infra import db, job_context
@@ -134,6 +135,7 @@ class RegistrationPipelineTests(unittest.TestCase):
             stack.enter_context(patch.object(registration, "validate_email_otp", side_effect=validate_email_otp))
             stack.enter_context(patch.object(registration, "navigate_email_otp_send", side_effect=navigate_email_otp_send))
             stack.enter_context(patch.object(registration, "request_sentinel_token", side_effect=request_sentinel))
+            stack.enter_context(patch.object(account_export, "human_delay", return_value=None))
             stack.enter_context(patch.object(registration, "create_account", side_effect=create_account))
             stack.enter_context(patch.object(registration, "save_account_data", side_effect=save_account))
             stack.enter_context(patch.object(registration._twofa_cfg, "ENABLE_2FA", False))
@@ -348,6 +350,22 @@ class RegistrationPipelineTests(unittest.TestCase):
             for call in gets.call_args_list + posts.call_args_list:
                 headers = call.kwargs["headers"]
                 self.assertEqual({key: headers.get(key) for key in expected}, expected)
+            for request in gets.call_args_list:
+                headers = request.kwargs["headers"]
+                if urlsplit(request.args[0]).path in ("/api/auth/csrf", "/api/auth/session"):
+                    self.assertEqual(headers["accept"], "*/*")
+                else:
+                    self.assertIn("image/jxl", headers["accept"].split(","))
+            callback_gets = [call for call in gets.call_args_list
+                             if urlsplit(call.args[0]).path in ("/api/auth/callback/openai", "/")]
+            self.assertEqual([call.args[0] for call in callback_gets], [
+                "https://chatgpt.com/api/auth/callback/openai", "https://chatgpt.com/",
+            ])
+            for call in callback_gets:
+                self.assertEqual(call.kwargs["headers"]["sec-fetch-user"], "?1")
+            session_headers = gets.call_args_list[-1].kwargs["headers"]
+            self.assertNotIn("sec-fetch-user", session_headers)
+            self.assertNotIn("content-type", session_headers)
 
     def test_registration_otp_recovery_keeps_high_entropy_on_resend(self):
         for include in (False, True):
@@ -409,47 +427,61 @@ class RegistrationPipelineTests(unittest.TestCase):
         self.assertTrue(observed["saved"])
         self.assertTrue(session.closed)
 
-    def test_new_registration_callback_headers_do_not_change_existing_account_navigation(self):
+    def test_registration_callback_uses_root_referer_and_preserves_branch_headers(self):
         finalize = registration._finalize_registration_session
-        session_info = {
-            "accessToken": "test-access", "user": {"id": "test-user", "email": "user@example.com"},
-            "account": {"id": "test-account", "planType": "free"}, "expires": "2030-01-01T00:00:00Z",
+        high_entropy_keys = {
+            "sec-ch-ua-full-version", "sec-ch-ua-full-version-list",
+            "sec-ch-ua-platform-version", "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-model",
         }
-        for kind in ("new_password", "existing"):
+        for kind in ("new_password", "new_passwordless", "existing"):
+            email = f"callback-{kind}@example.test"
+            session_info = {
+                "accessToken": "test-access", "user": {"id": "test-user", "email": email},
+                "account": {"id": "test-account", "planType": "free"}, "expires": "2030-01-01T00:00:00Z",
+            }
+            new_account = kind != "existing"
             otp_result = ({"page": {"type": "about_you"}, "continue_url": "/about-you"}
-                          if kind == "new_password" else
+                          if new_account else
                           {"continue_url": "https://chatgpt.com/api/auth/callback/openai"})
             with self.subTest(kind=kind), self._pipeline(
-                otp_result, kind=kind, step="password" if kind == "new_password" else "otp",
+                otp_result, kind=kind, step="password" if new_account else "otp", email=email,
             ) as (session, _), patch.object(
                 registration, "_finalize_registration_session", finalize,
-            ), patch.object(registration, "fetch_session", return_value=session_info) as fetch, patch.object(
-                registration, "get_registration_state", return_value={
-                    "kind": kind, "step": "password" if kind == "new_password" else "otp",
-                    "page": {"type": "signup_password" if kind == "new_password" else "email_otp"},
-                    "continue_url": "https://auth.openai.com/create-account/password" if kind == "new_password"
-                    else "https://auth.openai.com/email-verification",
-                },
-            ), patch.object(
-                session, "get", return_value=SimpleNamespace(url="https://chatgpt.com/", status_code=200, headers={}),
-            ) as navigate:
-                result = self._run()
+            ), patch.object(registration, "get_registration_state", return_value={
+                "kind": kind, "step": "password" if new_account else "otp",
+                "page": {"type": "signup_password" if new_account else "email_otp"},
+                "continue_url": "https://auth.openai.com/create-account/password" if new_account
+                else "https://auth.openai.com/email-verification",
+            }), patch.object(registration, "wait_for_otp", return_value="654321"), patch.object(session, "get", side_effect=[
+                SimpleNamespace(url="https://chatgpt.com/api/auth/callback/openai", status_code=302,
+                                headers={"Location": "/"}),
+                SimpleNamespace(url="https://chatgpt.com/", status_code=200, headers={}),
+                SimpleNamespace(url="https://chatgpt.com/api/auth/session", status_code=200, headers={},
+                                json=lambda: session_info, raise_for_status=lambda: None),
+            ]) as requests_sent:
+                result = registration.run_registration(email, "Test User", "1995-01-01", otp_code="123456")
 
             self.assertTrue(result["success"], msg=result)
-            headers = navigate.call_args.kwargs["headers"]
-            lowered_headers = {k.lower() for k in headers}
-            self.assertEqual(headers["referer"], "https://auth.openai.com/" if kind == "new_password"
-                             else "https://auth.openai.com/email-verification")
-            self.assertEqual(headers.get("sec-fetch-user"), None if kind == "new_password" else "?1")
-            self.assertEqual(headers["sec-fetch-site"], "cross-site")
-            self.assertTrue({
-                "sec-ch-ua-full-version", "sec-ch-ua-full-version-list",
-                "sec-ch-ua-platform-version", "sec-ch-ua-arch",
-                "sec-ch-ua-bitness", "sec-ch-ua-model",
-            }.issubset(lowered_headers))
-            fetch.assert_called_once_with(session, include_high_entropy=True)
-            saved = db.get_account_by_email("user@example.com")
-            self.assertEqual(saved["access_token"], session_info["accessToken"])
+            self.assertEqual([request.args[0] for request in requests_sent.call_args_list], [
+                "https://chatgpt.com/api/auth/callback/openai", "https://chatgpt.com/",
+                "https://chatgpt.com/api/auth/session",
+            ])
+            for index, request in enumerate(requests_sent.call_args_list):
+                headers = {key.lower(): value for key, value in request.kwargs["headers"].items()}
+                self.assertTrue(high_entropy_keys.issubset(headers))
+                self.assertNotIn("content-type", headers)
+                if index < 2:
+                    self.assertEqual(headers["referer"], "https://auth.openai.com/")
+                    self.assertEqual(headers.get("sec-fetch-user"), "?1" if new_account or index == 0 else None)
+                    self.assertEqual(headers["sec-fetch-site"], "cross-site")
+                    self.assertEqual(headers["priority"], "u=0, i")
+                    self.assertFalse(request.kwargs["allow_redirects"])
+                else:
+                    self.assertNotIn("sec-fetch-user", headers)
+                    self.assertEqual(headers["referer"], "https://chatgpt.com/")
+                    self.assertEqual(headers["sec-fetch-site"], "same-origin")
+                    self.assertEqual(headers["priority"], "u=1, i")
+            self.assertEqual(db.get_account_by_email(email)["access_token"], session_info["accessToken"])
 
     def test_sdk_failure_preserves_its_stage_and_prevents_password_submission(self):
         from core.openai.auth.sentinel_runner import SentinelSDKError
@@ -649,7 +681,7 @@ class RegistrationPipelineTests(unittest.TestCase):
                     "continue_url": "", "classification_source": "authorize_continue",
                     "otp_delivery_required": True,
                 }) as probe, \
-                patch.object(registration, "send_email_otp", side_effect=send_otp) as send, \
+                patch.object(openai_auth, "send_email_otp", side_effect=send_otp) as send, \
                 patch.object(registration, "validate_email_otp", side_effect=validate) as validate_otp, \
                 patch.object(registration, "register_user") as register:
             result = self._run()
@@ -741,7 +773,7 @@ class RegistrationPipelineTests(unittest.TestCase):
     def test_passwordless_uncertain_submission_keeps_candidate_for_next_login(self):
         with self._pipeline({}, kind="new_passwordless") as (session, _), \
                 patch.object(registration, "register_user", side_effect=TimeoutError("connection lost")), \
-                patch.object(registration, "request_login_otp") as fallback:
+                patch.object(openai_auth, "request_login_otp") as fallback:
             result = self._run()
         self.assertFalse(result["success"])
         self.assertEqual(result["registration"]["password_state"], "submission_unknown")
@@ -754,7 +786,7 @@ class RegistrationPipelineTests(unittest.TestCase):
         self.assertTrue(session.closed)
 
         with self._pipeline({}, kind="existing") as (session, _), patch.object(
-            registration, "verify_login_password",
+            openai_auth, "verify_login_password",
             return_value={"continue_url": "https://chatgpt.com/api/auth/callback/openai"},
         ) as verify:
             retry = self._run()
@@ -795,7 +827,7 @@ class RegistrationPipelineTests(unittest.TestCase):
         with self._pipeline({}, kind="existing") as (session, _), \
                 patch.object(registration, "follow_authorize", return_value="https://auth.openai.com/log-in/password"), \
                 patch.object(registration, "get_registration_state", openai_auth.get_registration_state), \
-                patch.object(registration, "verify_login_password", return_value={
+                patch.object(openai_auth, "verify_login_password", return_value={
                     "continue_url": "https://chatgpt.com/api/auth/callback/openai"}) as verify, \
                 patch.object(registration, "register_user") as create:
             result = self._run()
@@ -825,8 +857,8 @@ class RegistrationPipelineTests(unittest.TestCase):
             "account_deactivated", error_code="account_deactivated",
         )
         with self._pipeline({}, kind="existing") as (session, _), \
-                patch.object(registration, "verify_login_password", side_effect=error) as verify, \
-                patch.object(registration, "request_login_otp") as otp, \
+                patch.object(openai_auth, "verify_login_password", side_effect=error) as verify, \
+                patch.object(openai_auth, "request_login_otp") as otp, \
                 patch.object(registration, "_finalize_registration_session") as callback, \
                 patch.object(registration, "settle_email_on_failure") as release:
             result = self._run()
@@ -857,9 +889,9 @@ class RegistrationPipelineTests(unittest.TestCase):
             "continue_url": "https://auth.openai.com/mfa-challenge/factor-placeholder",
         }
         with self._pipeline({}, kind="existing") as (session, _), \
-                patch.object(registration, "verify_login_password", return_value=mfa_state), \
-                patch.object(registration, "verify_login_totp", side_effect=error) as verify, \
-                patch.object(registration, "request_login_otp") as otp, \
+                patch.object(openai_auth, "verify_login_password", return_value=mfa_state), \
+                patch.object(openai_auth, "verify_login_totp", side_effect=error) as verify, \
+                patch.object(openai_auth, "request_login_otp") as otp, \
                 patch.object(registration, "_finalize_registration_session") as callback, \
                 patch.object(registration, "settle_email_on_failure") as release:
             result = self._run()
@@ -882,7 +914,7 @@ class RegistrationPipelineTests(unittest.TestCase):
                 patch.object(registration, "get_registration_state", return_value={
                     "kind": "existing", "step": "otp", "page": {"type": "email_otp"},
                     "continue_url": "https://auth.openai.com/email-verification"}), \
-                patch.object(registration, "verify_login_password") as password:
+                patch.object(openai_auth, "verify_login_password") as password:
             result = self._run()
         self.assertTrue(result["success"])
         self.assertTrue(result["registration"]["authenticated"])
@@ -890,11 +922,259 @@ class RegistrationPipelineTests(unittest.TestCase):
         password.assert_not_called()
         self.assertTrue(session.closed)
 
+    def test_existing_workspace_uses_personal_candidate_after_password_otp_or_totp(self):
+        finalize = registration._finalize_registration_session
+        workspace = {
+            "page": {"type": "workspace", "payload": {"workspaces": [
+                {"id": "org-first", "kind": "organization"},
+                {"id": "personal-target", "kind": "personal"},
+                {"id": "personal-target", "kind": "personal"},
+            ]}},
+        }
+        next_url = "https://auth.openai.com/authorize/continue?state=fixture"
+        for route in ("password", "otp", "totp"):
+            with self.subTest(route=route):
+                email = f"workspace-{route}@example.test"
+                session_info = {
+                    "accessToken": "workspace-at", "user": {"id": "test-user", "email": email},
+                    "account": {"planType": "free"}, "expires": "2030-01-01T00:00:00Z",
+                }
+                if route != "otp":
+                    db.insert_account(email=email, access_token="old-token",
+                                      totp_secret="JBSWY3DPEHPK3PXP" if route == "totp" else None,
+                                      extra={"registration_password": "stored-password"})
+                entry = {
+                    "kind": "existing",
+                    "page": {"type": "email_otp_verification" if route == "otp" else "login_password"},
+                    "continue_url": "https://auth.openai.com/email-verification" if route == "otp"
+                    else "https://auth.openai.com/log-in/password",
+                }
+                password_result = workspace if route == "password" else {
+                    "page": {"type": "mfa_challenge", "payload": {"factor_id": "fixture-factor"}},
+                }
+                document_id = ""
+
+                def follow_authorize(current_session, *_args, **_kwargs):
+                    nonlocal document_id
+                    current_session.auth_page = "current-auth-page"
+                    document_id = current_session.document_navigation_id
+                    return entry["continue_url"]
+
+                with self._pipeline(workspace, kind="existing", email=email) as (session, _), \
+                        patch.object(registration, "follow_authorize", side_effect=follow_authorize), \
+                        patch.object(registration, "get_registration_state", return_value=entry), \
+                        patch.object(openai_auth, "verify_login_password", return_value=password_result), \
+                        patch.object(openai_auth, "verify_login_totp", return_value=workspace), \
+                        patch.object(openai_auth, "request_sentinel_token", side_effect=registration.request_sentinel_token), \
+                        patch.object(registration, "_finalize_registration_session", finalize):
+                    session.oai_session_id = "fixture-session"
+                    session.datadog_trace_id = "1"
+                    session.datadog_parent_id = "2"
+                    session.get = Mock(side_effect=[
+                        SimpleNamespace(status_code=302, headers={
+                            "Location": "https://chatgpt.com/api/auth/callback/openai",
+                        }),
+                        SimpleNamespace(status_code=302, headers={"Location": "/"}),
+                        SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+                        SimpleNamespace(status_code=200, headers={}, json=lambda: session_info,
+                                        raise_for_status=lambda: None),
+                    ])
+                    session.post = Mock(return_value=SimpleNamespace(
+                        status_code=200, headers={}, json=lambda: {"continue_url": next_url},
+                    ))
+                    result = registration.run_registration(email, "Test User", "1995-01-01", otp_code="123456")
+
+                self.assertTrue(result["success"], result)
+                self.assertEqual(db.get_account_by_email(email)["access_token"], "workspace-at")
+                session.post.assert_called_once()
+                request = session.post.call_args
+                self.assertEqual(request.args[0], "https://auth.openai.com/api/accounts/workspace/select")
+                self.assertEqual(json.loads(request.kwargs["data"]), {"workspace_id": "personal-target"})
+                headers = request.kwargs["headers"]
+                self.assertEqual(headers["openai-auth-page"], "current-auth-page")
+                self.assertEqual(headers["x-openai-document-navigation-id"], document_id)
+                self.assertEqual(headers["priority"], "u=1, i")
+                self.assertTrue({
+                    "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-full-version",
+                    "sec-ch-ua-full-version-list", "sec-ch-ua-model", "sec-ch-ua-platform-version",
+                }.isdisjoint({name.lower() for name in headers}))
+                self.assertTrue({"sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"}.issubset(headers))
+                self.assertEqual(json.loads(headers["openai-sentinel-token"])["flow"], "authorize_continue")
+                self.assertEqual([request.args[0] for request in session.get.call_args_list], [
+                    next_url, "https://chatgpt.com/api/auth/callback/openai", "https://chatgpt.com/",
+                    "https://chatgpt.com/api/auth/session",
+                ])
+                for index, request in enumerate(session.get.call_args_list):
+                    self.assertEqual(request.kwargs["headers"]["referer"], "https://auth.openai.com/"
+                                     if index < 3 else "https://chatgpt.com/")
+
+    def test_existing_workspace_failure_never_starts_callback_or_saves_account(self):
+        cases = [
+            ([{"id": "org-only", "kind": "organization"}], "", 200, {"continue_url": "https://chatgpt.com/"}),
+            ([{"id": "one", "kind": "personal"}, {"id": "two", "kind": "personal"}], "", 200, {}),
+            ([{"id": "", "kind": "personal"}], "", 200, {}),
+            ([{"id": "one", "kind": "personal"}], "https://chatgpt.com/callback", 200, {}),
+            ([{"id": "one", "kind": "personal"}], "", 502, {}),
+            ([{"id": "one", "kind": "personal"}], "", 200, {}),
+            ([{"id": "one", "kind": "personal"}], "", 200, {"continue_url": "https://auth.openai.com/about-you"}),
+        ]
+        for candidates, url, status, reply in cases:
+            with self.subTest(candidates=candidates, url=url, status=status, reply=reply):
+                state = {"page": {"type": "workspace", "payload": {"workspaces": candidates}}, "continue_url": url}
+                with self._pipeline(state, kind="existing") as (session, _), \
+                        patch.object(registration, "get_registration_state", return_value={
+                            "kind": "existing", "page": {"type": "email_otp_verification"},
+                        }), \
+                        patch.object(openai_auth, "request_sentinel_token", side_effect=registration.request_sentinel_token), \
+                        patch.object(registration, "_finalize_registration_session") as finalize:
+                    session.auth_page = "current-auth-page"
+                    session.oai_session_id = "fixture-session"
+                    session.datadog_trace_id = "1"
+                    session.datadog_parent_id = "2"
+                    session.post = Mock(return_value=SimpleNamespace(
+                        status_code=status, headers={}, json=lambda: reply,
+                    ))
+                    result = self._run()
+                self.assertFalse(result["success"])
+                self.assertFalse(result["registration"]["authenticated"])
+                self.assertFalse(result["registration"]["account_saved"])
+                finalize.assert_not_called()
+                self.assertIsNone(db.get_account_by_email("user@example.com"))
+
+    def test_login_callback_workspace_requires_typed_personal_cookie_for_both_entries(self):
+        finalize = registration._finalize_registration_session
+        for entry in ("registration", "reauth"):
+            for typed in (False, True):
+                with self.subTest(entry=entry, typed=typed), self._pipeline({}) as (session, _), \
+                        patch.object(openai_auth, "request_sentinel_token", side_effect=registration.request_sentinel_token), \
+                        patch.object(account_export, "human_delay"):
+                    candidates = [{"id": "org-first", "kind": "organization"},
+                                  {"id": "personal-second", **({"kind": "personal"} if typed else {})}]
+                    payload = base64.urlsafe_b64encode(json.dumps({"workspaces": candidates}).encode()).decode().rstrip("=")
+                    session.session = SimpleNamespace(cookies={"oai-client-auth-session": f"{payload}.sig.sig"})
+                    session.oai_session_id = "fixture-session"
+                    session.datadog_trace_id = "1"
+                    session.datadog_parent_id = "2"
+                    session.get = Mock(side_effect=[
+                        SimpleNamespace(status_code=200, headers={}, url="https://auth.openai.com/workspace", text=""),
+                        SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/api/auth/callback/openai"),
+                        SimpleNamespace(status_code=200, headers={}, raise_for_status=lambda: None,
+                                        json=lambda: {"accessToken": "personal-session-at"}),
+                    ])
+                    session.post = Mock(return_value=SimpleNamespace(
+                        status_code=200, headers={},
+                        json=lambda: {"continue_url": "https://chatgpt.com/api/auth/callback/openai"},
+                    ))
+
+                    def complete():
+                        if entry == "registration":
+                            return finalize(session, "https://auth.openai.com/workspace", "user@example.com",
+                                            include_high_entropy=True, personal_workspace=True)
+                        return account_export.complete_auth_session(
+                            session, "https://auth.openai.com/workspace", referer="https://auth.openai.com/email-verification",
+                            personal_workspace=True,
+                        )
+
+                    if typed:
+                        info, token = complete()
+                        self.assertEqual(info["accessToken"], token)
+                        self.assertEqual(token, "personal-session-at")
+                        self.assertEqual(json.loads(session.post.call_args.kwargs["data"]),
+                                         {"workspace_id": "personal-second"})
+                        self.assertEqual(session.get.call_args_list[-1].args[0], "https://chatgpt.com/api/auth/session")
+                        self.assertEqual([request.args[0] for request in session.get.call_args_list], [
+                            "https://auth.openai.com/workspace", "https://chatgpt.com/api/auth/callback/openai",
+                            "https://chatgpt.com/api/auth/session",
+                        ])
+                        self.assertEqual(session.post.call_args.kwargs["headers"]["referer"],
+                                         "https://auth.openai.com/workspace")
+                        high_entropy_keys = {
+                            "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-full-version",
+                            "sec-ch-ua-full-version-list", "sec-ch-ua-model", "sec-ch-ua-platform-version",
+                        }
+                        selection_headers = session.post.call_args.kwargs["headers"]
+                        self.assertTrue(high_entropy_keys.isdisjoint({name.lower() for name in selection_headers}))
+                        callback_referer = ("https://auth.openai.com/" if entry == "registration"
+                                            else "https://auth.openai.com/email-verification")
+                        for index, request in enumerate(session.get.call_args_list):
+                            headers = request.kwargs["headers"]
+                            self.assertEqual(headers["referer"], callback_referer
+                                             if index < 2 else "https://chatgpt.com/")
+                            self.assertEqual(high_entropy_keys.issubset(headers), entry == "registration")
+                            if entry == "reauth":
+                                self.assertTrue(high_entropy_keys.isdisjoint(headers))
+                    else:
+                        with self.assertRaises(ValueError):
+                            complete()
+                        session.post.assert_not_called()
+                        self.assertEqual(session.get.call_count, 1)
+
+    def test_new_and_approved_profile_continuation_keep_generic_workspace_callback(self):
+        finalize = registration._finalize_registration_session
+        cookie_payload = base64.urlsafe_b64encode(json.dumps({
+            "workspaces": [{"id": "untyped-profile-workspace"}],
+        }).encode()).decode().rstrip("=")
+        for kind, mode in (("new_password", ""), ("new_passwordless", ""),
+                           ("existing", "post_signup"), ("existing", "onboarding")):
+            email = f"profile-workspace-{kind}-{mode}@example.test"
+            session_info = {"accessToken": "profile-at", "user": {"id": "test-user", "email": email},
+                            "account": {"planType": "free"}, "expires": "2030-01-01T00:00:00Z"}
+            with self.subTest(kind=kind, mode=mode), self._pipeline({
+                "page": {"type": "about_you"}, "continue_url": "/about-you",
+            }, kind=kind, email=email) as (session, _), patch.object(registration, "create_account", return_value={
+                "continue_url": "https://auth.openai.com/authorize/continue",
+            }), patch.object(registration, "_finalize_registration_session", finalize), \
+                    patch.object(registration, "wait_for_otp", return_value="654321"), \
+                    patch.object(session, "get", side_effect=[
+                        SimpleNamespace(status_code=302, headers={"Location": "/workspace"},
+                                        url="https://auth.openai.com/authorize/continue"),
+                        SimpleNamespace(status_code=200, headers={}, url="https://auth.openai.com/workspace", text=""),
+                        SimpleNamespace(status_code=302, headers={"Location": "/"},
+                                        url="https://chatgpt.com/api/auth/callback/openai"),
+                        SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+                        SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/api/auth/session",
+                                        json=lambda: session_info, raise_for_status=lambda: None),
+                    ]) as gets, patch.object(session, "post", return_value=SimpleNamespace(
+                        status_code=200, headers={},
+                        json=lambda: {"continue_url": "https://chatgpt.com/api/auth/callback/openai"},
+                    )) as post:
+                session.session = SimpleNamespace(cookies={"oai-client-auth-session": f"{cookie_payload}.sig.sig"})
+                if kind == "existing":
+                    entry = {"kind": kind, "page": {"type": "email_otp_verification", "payload": {
+                        "email_verification_mode": mode,
+                    }}, "continue_url": "https://auth.openai.com/email-verification"}
+                    with patch.object(registration, "get_registration_state", return_value=entry):
+                        result = registration.run_registration(email, "Test User", "1995-01-01", otp_code="123456")
+                else:
+                    result = registration.run_registration(email, "Test User", "1995-01-01", otp_code="123456")
+            self.assertTrue(result["success"], result)
+            self.assertEqual(db.get_account_by_email(email)["access_token"], "profile-at")
+            self.assertEqual(json.loads(post.call_args.kwargs["data"]), {"workspace_id": "untyped-profile-workspace"})
+            self.assertEqual([request.args[0] for request in gets.call_args_list], [
+                "https://auth.openai.com/authorize/continue", "https://auth.openai.com/workspace",
+                "https://chatgpt.com/api/auth/callback/openai", "https://chatgpt.com/",
+                "https://chatgpt.com/api/auth/session",
+            ])
+            self.assertEqual([request.kwargs["headers"].get("sec-fetch-user") for request in gets.call_args_list],
+                             ["?1", "?1" if kind != "existing" else None, None, None, None])
+            high_entropy_keys = {
+                "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-full-version",
+                "sec-ch-ua-full-version-list", "sec-ch-ua-model", "sec-ch-ua-platform-version",
+            }
+            selection_headers = post.call_args.kwargs["headers"]
+            self.assertTrue(high_entropy_keys.isdisjoint(selection_headers))
+            self.assertEqual(selection_headers["referer"], "https://auth.openai.com/workspace")
+            self.assertNotIn("sec-fetch-user", selection_headers)
+            for index, request in enumerate(gets.call_args_list):
+                self.assertTrue(high_entropy_keys.issubset(request.kwargs["headers"]))
+                self.assertEqual(request.kwargs["headers"]["referer"], "https://auth.openai.com/"
+                                 if index < 4 else "https://chatgpt.com/")
+
     def test_existing_profile_transition_is_rejected_without_modification(self):
         db.insert_account(email="user@example.com", access_token="old-token",
             extra={"registration_password": "stored-password"})
         with self._pipeline({}, kind="existing") as (session, _), \
-                patch.object(registration, "verify_login_password", return_value={
+                patch.object(openai_auth, "verify_login_password", return_value={
                     "page": {"type": "about_you"}, "continue_url": "/about-you"}), \
                 patch.object(registration, "create_account") as create, \
                 patch.object(registration, "settle_email_on_failure") as release:
@@ -909,7 +1189,7 @@ class RegistrationPipelineTests(unittest.TestCase):
         finalize = registration._finalize_registration_session
         with self._pipeline({"continue_url": "https://chatgpt.com/api/auth/callback/openai"}), \
                 patch.object(registration, "_finalize_registration_session", finalize), \
-                patch.object(registration, "follow_oauth_callback", side_effect=requests.ConnectionError("reset")), \
+                patch.object(account_export, "follow_oauth_callback", side_effect=requests.ConnectionError("reset")), \
                 patch.object(registration, "settle_email_on_failure") as settle:
             result = self._run()
         self.assertFalse(result["success"])
@@ -939,7 +1219,7 @@ class RegistrationPipelineTests(unittest.TestCase):
                 session = _Session()
                 session.reset_circuit_breaker = Mock(wraps=session.reset_circuit_breaker)
                 with patch.object(session, "get", side_effect=[redirect, error]) as get, \
-                        patch.object(registration, "human_delay") as delay, \
+                        patch.object(account_export, "human_delay") as delay, \
                         patch.object(registration.time, "sleep") as sleep:
                     with self.assertRaisesRegex(RuntimeError, "OAuth 回调失败") as caught:
                         registration._finalize_registration_session(session, start, "user@example.com")
@@ -976,7 +1256,7 @@ class RegistrationPipelineTests(unittest.TestCase):
             SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: session_info),
         ]
         with patch.object(session, "get", side_effect=responses) as get, \
-                patch.object(registration, "human_delay") as delay, \
+                patch.object(account_export, "human_delay") as delay, \
                 patch.object(registration.time, "sleep") as sleep:
             info, token = registration._finalize_registration_session(session, start, "user@example.com")
 
@@ -994,7 +1274,7 @@ class RegistrationPipelineTests(unittest.TestCase):
         session.reset_circuit_breaker = Mock(wraps=session.reset_circuit_breaker)
 
         # 空 continue_url 立即失败且不重试。
-        with patch.object(registration, "follow_oauth_callback") as callback, \
+        with patch.object(account_export, "follow_oauth_callback") as callback, \
                 patch.object(registration.time, "sleep") as sleep:
             with self.assertRaisesRegex(RuntimeError, "缺少 continue_url"):
                 registration._finalize_registration_session(session, "   ", "user@example.com")
@@ -1004,7 +1284,7 @@ class RegistrationPipelineTests(unittest.TestCase):
         # 阶段 1 直接传播停止、重定向超限和输入错误。
         for exc in (TooManyRedirects("too many"), job_context.StopRequested("stop-1"), ValueError("bad URL")):
             with self.subTest(stage=1, exc=type(exc).__name__), \
-                    patch.object(registration, "follow_oauth_callback", side_effect=exc) as cb, \
+                    patch.object(account_export, "follow_oauth_callback", side_effect=exc) as cb, \
                     patch.object(registration.time, "sleep") as sleep:
                 session.reset_circuit_breaker.reset_mock()
                 with self.assertRaises(type(exc)):
@@ -1016,9 +1296,9 @@ class RegistrationPipelineTests(unittest.TestCase):
                 session.reset_circuit_breaker.assert_not_called()
 
         # StopRequested 在 post_auth 阶段立即穿透，不进入 fetch_session。
-        with patch.object(registration, "follow_oauth_callback", return_value="https://chatgpt.com/"), \
-                patch.object(registration, "human_delay", side_effect=job_context.StopRequested("stop-delay")), \
-                patch.object(registration, "fetch_session") as fetch:
+        with patch.object(account_export, "follow_oauth_callback", return_value="https://chatgpt.com/"), \
+                patch.object(account_export, "human_delay", side_effect=job_context.StopRequested("stop-delay")), \
+                patch.object(account_export, "fetch_session") as fetch:
             with self.assertRaises(job_context.StopRequested):
                 registration._finalize_registration_session(
                     session, "https://auth.openai.com/authorize/continue", "user@example.com",
@@ -1028,9 +1308,9 @@ class RegistrationPipelineTests(unittest.TestCase):
         # StopRequested / TooManyRedirects 在阶段 2 立即抛出且不重放回调。
         for exc in (job_context.StopRequested("stop-2"), TooManyRedirects("session redirects")):
             with self.subTest(stage=2, exc=type(exc).__name__), \
-                    patch.object(registration, "follow_oauth_callback", return_value="https://chatgpt.com/") as cb, \
-                    patch.object(registration, "human_delay"), \
-                    patch.object(registration, "fetch_session", side_effect=exc) as fetch, \
+                    patch.object(account_export, "follow_oauth_callback", return_value="https://chatgpt.com/") as cb, \
+                    patch.object(account_export, "human_delay"), \
+                    patch.object(account_export, "fetch_session", side_effect=exc) as fetch, \
                     patch.object(registration.time, "sleep") as sleep:
                 session.reset_circuit_breaker.reset_mock()
                 with self.assertRaises(type(exc)):
@@ -1043,9 +1323,9 @@ class RegistrationPipelineTests(unittest.TestCase):
                 session.reset_circuit_breaker.assert_not_called()
 
         # 阶段 2 耗尽仍保持既有异常语义，且不重放回调。
-        with patch.object(registration, "follow_oauth_callback", return_value="https://chatgpt.com/") as cb, \
-                patch.object(registration, "human_delay"), \
-                patch.object(registration, "fetch_session", side_effect=TimeoutError("still down")) as fetch, \
+        with patch.object(account_export, "follow_oauth_callback", return_value="https://chatgpt.com/") as cb, \
+                patch.object(account_export, "human_delay"), \
+                patch.object(account_export, "fetch_session", side_effect=TimeoutError("still down")) as fetch, \
                 patch.object(registration.time, "sleep") as sleep:
             with self.assertRaisesRegex(RuntimeError, "拉取 Session Token 重试耗尽") as caught:
                 registration._finalize_registration_session(
@@ -1079,7 +1359,10 @@ class RegistrationPipelineTests(unittest.TestCase):
         session.post.assert_called_once()
         self.assertEqual(session.post.call_args.args[0], "https://auth.openai.com/api/accounts/workspace/select")
         self.assertEqual(json.loads(session.post.call_args.kwargs["data"]), {"workspace_id": "ws-cookie"})
-        self.assertIn("sec-ch-ua-full-version", session.post.call_args.kwargs["headers"])
+        self.assertTrue({
+            "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-full-version",
+            "sec-ch-ua-full-version-list", "sec-ch-ua-model", "sec-ch-ua-platform-version",
+        }.isdisjoint(session.post.call_args.kwargs["headers"]))
         self.assertEqual(finalize.call_args.args[1], "https://chatgpt.com/api/auth/callback/openai?code=ws")
 
         # 无可用 workspace_id 且缺少 continue_url 时按原边界失败；existing 不补 _reauthorize_for_session。
@@ -1099,7 +1382,7 @@ class RegistrationPipelineTests(unittest.TestCase):
         )
         with self._pipeline({}, kind="existing") as (existing_sess, _), \
                 patch.object(registration, "_finalize_registration_session", finalize), \
-                patch.object(registration, "verify_login_password", return_value={"page": {"type": "external_url"}}):
+                patch.object(openai_auth, "verify_login_password", return_value={"page": {"type": "external_url"}}):
             existing_sess.get = Mock()
             existing_failed = self._run()
         self.assertFalse(existing_failed["success"])
@@ -1205,7 +1488,7 @@ class RegistrationPipelineTests(unittest.TestCase):
                 with self._pipeline({}, kind=kind) as (session, observed), \
                         patch.object(registration, "register_user", openai_auth.register_user), \
                         patch.object(session, "post", return_value=response), \
-                        patch.object(registration, "request_login_otp") as fallback, \
+                        patch.object(openai_auth, "request_login_otp") as fallback, \
                         patch.object(registration, "navigate_email_otp_send") as send, \
                         patch.object(registration, "validate_email_otp") as validate:
                     self._run_one_job(job["id"], kind)
@@ -1276,10 +1559,13 @@ class RegistrationPipelineTests(unittest.TestCase):
     def test_registration_totp_fallback_uses_independent_session_and_same_proxy(self):
         reauth_session = _Session()
         reauth_session.proxy = "http://proxy.example:8080"
+        reauth_session.device_id = ""
 
         def bind_slow(session, email, *, on_pending_secret, **_kwargs):
             self.assertIs(session, reauth_session)
             self.assertEqual(email, "user@example.com")
+            self.assertEqual(session.device_id, "server-device")
+            initialize.assert_called_once_with(session)
             on_pending_secret("slow-secret")
             return "slow-secret"
 
@@ -1287,6 +1573,7 @@ class RegistrationPipelineTests(unittest.TestCase):
                 patch.object(registration._twofa_cfg, "ENABLE_2FA", True), \
                 patch.object(registration, "BrowserSession", side_effect=[session, reauth_session]) as session_factory, \
                 patch.object(registration, "setup_2fa_inline", side_effect=RuntimeError("fast path rejected")), \
+                patch.object(registration, "initialize_server_device", side_effect=lambda current: setattr(current, "device_id", "server-device")) as initialize, \
                 patch.object(registration, "setup_2fa", side_effect=bind_slow):
             session.proxy = reauth_session.proxy
             result = self._run()
@@ -1296,6 +1583,79 @@ class RegistrationPipelineTests(unittest.TestCase):
         credentials = db.get_account_credentials("user@example.com")
         self.assertEqual(credentials["totp_secret"], "slow-secret")
         self.assertIsNone(credentials["pending_tfa_secret"])
+
+    def test_registration_reauth_binds_device_before_signin_and_probe(self):
+        original = _Session()
+        reauth = _Session()
+        reauth.device_id = ""
+        events = []
+
+        def trigger(current, _email):
+            self.assertEqual(current.device_id, "bound-server-device")
+            events.append("signin")
+            return "https://auth.openai.com/authorize"
+
+        def probe(current, _email, *, strict):
+            self.assertTrue(strict)
+            self.assertEqual(current.device_id, "bound-server-device")
+            events.append("probe")
+            return {"continue_url": "https://chatgpt.com/api/auth/callback/openai"}
+
+        with patch.object(registration, "BrowserSession", return_value=reauth), \
+                patch.object(registration, "setup_2fa_inline", side_effect=RuntimeError("recent_auth_required")), \
+                patch.object(reauth, "get", side_effect=lambda *_args, **_kwargs: (
+                    events.append("warmup") or SimpleNamespace(raise_for_status=lambda: None)
+                )), \
+                patch.object(reauth, "get_server_device_id", return_value="bound-server-device"), \
+                patch.object(account_export, "_trigger_reauth_with_retry", side_effect=trigger), \
+                patch.object(account_export, "_follow_reauth_with_retry"), \
+                patch.object(openai_auth, "probe_registration_state", side_effect=probe), \
+                patch.object(account_export, "complete_auth_session", return_value=({"accessToken": "fresh-at"}, "fresh-at")), \
+                patch.object(openai_auth, "get_mfa_enabled", return_value=False), \
+                patch.object(account_export, "_enroll_totp", return_value=("reauth-secret", "enrollment")), \
+                patch.object(account_export, "_activate_totp"), \
+                patch.object(account_export, "_verify_mfa_after_activation"), \
+                patch.object(account_export, "human_delay"):
+            secret = registration._setup_registration_totp(original, "device@example.test", "old-at", "saved-password")
+
+        self.assertEqual(secret, "reauth-secret")
+        self.assertEqual(events, ["warmup", "signin", "probe"])
+        self.assertTrue(reauth.closed)
+
+    def test_registration_reauth_device_failure_or_stop_never_starts_signin(self):
+        for failure in (RuntimeError("missing server device"), job_context.StopRequested("stop")):
+            reauth = _Session()
+            with self.subTest(failure=type(failure).__name__), \
+                    patch.object(registration, "BrowserSession", return_value=reauth), \
+                    patch.object(registration, "setup_2fa_inline", side_effect=RuntimeError("recent_auth_required")), \
+                    patch.object(registration, "initialize_server_device", side_effect=failure), \
+                    patch.object(registration, "setup_2fa") as slow:
+                with self.assertRaises(type(failure)) as caught:
+                    registration._setup_registration_totp(_Session(), "device@example.test", "old-at", "saved-password")
+            self.assertIs(caught.exception, failure)
+            slow.assert_not_called()
+            self.assertTrue(reauth.closed)
+
+    def test_registration_saves_refreshed_at_when_reauth_binding_fails(self):
+        reauth = _Session()
+
+        def bind(_session, _email, *, on_access_token, **_kwargs):
+            on_access_token("fresh-before-binding-failed")
+            raise RuntimeError("enroll failed")
+
+        with self._pipeline({"continue_url": "https://chatgpt.com/api/auth/callback/openai"}) as (session, _), \
+                patch.object(registration._twofa_cfg, "ENABLE_2FA", True), \
+                patch.object(registration, "BrowserSession", side_effect=[session, reauth]), \
+                patch.object(registration, "initialize_server_device"), \
+                patch.object(registration, "setup_2fa_inline", side_effect=RuntimeError("recent_auth_required")), \
+                patch.object(registration, "setup_2fa", side_effect=bind):
+            result = self._run()
+        self.assertTrue(result["partial"])
+        self.assertFalse(result["success"])
+        self.assertEqual(db.get_account_by_email("user@example.com")["access_token"], "fresh-before-binding-failed")
+        self.assertEqual(result["registration"]["twofa_status"], "failed")
+        self.assertTrue(reauth.closed)
+
     def test_pending_secret_persistence_failure_stops_before_slow_path(self):
         session = _Session()
         with patch.object(
@@ -1324,7 +1684,7 @@ class RegistrationPipelineTests(unittest.TestCase):
             side_effect=lambda _session, _email, *, on_already_enabled, **_kwargs: on_already_enabled(),
         ) as slow_path, patch.object(
             registration, "BrowserSession", return_value=_Session(),
-        ):
+        ), patch.object(registration, "initialize_server_device"):
             secret = registration._setup_registration_totp(
                 session, "recovery@example.test", "access-token", "login-password",
             )
@@ -1333,6 +1693,63 @@ class RegistrationPipelineTests(unittest.TestCase):
         credentials = db.get_account_credentials("recovery@example.test")
         self.assertEqual(credentials["totp_secret"], "pending-after-timeout")
         self.assertIsNone(credentials["pending_tfa_secret"])
+
+    def test_activation_non_200_recovers_pending_or_keeps_partial_with_fresh_at(self):
+        for recover in (True, False):
+            email = f"activation-{recover}@example.test"
+            reauth = _Session()
+            reauth.proxy = "http://proxy.example:8080"
+            reauth.device_id = ""
+            with self.subTest(recover=recover), self._pipeline({
+                "continue_url": "https://chatgpt.com/api/auth/callback/openai",
+            }, email=email) as (session, _):
+                session.proxy = reauth.proxy
+                for current, status in ((session, 201), (reauth, 302)):
+                    response = requests.Response()
+                    response.status_code = status
+                    response.url = "https://chatgpt.com/backend-api/accounts/mfa/user/activate_enrollment"
+                    response._content = b"{}"
+                    current.get_chatgpt_headers = Mock(return_value={})
+                    current.post = Mock(return_value=response)
+                with patch.object(registration._twofa_cfg, "ENABLE_2FA", True), \
+                        patch.object(registration, "BrowserSession", side_effect=[session, reauth]) as factory, \
+                        patch.object(registration, "initialize_server_device",
+                                     side_effect=lambda current: setattr(current, "device_id", "server-device")), \
+                        patch.object(account_export, "_trigger_reauth_with_retry", return_value="auth-url"), \
+                        patch.object(account_export, "_follow_reauth_with_retry"), \
+                        patch.object(openai_auth, "probe_registration_state", return_value={}), \
+                        patch("core.openai.auth.existing_login.continue_existing_login",
+                              return_value=SimpleNamespace(access_token="fresh-at")), \
+                        patch.object(openai_auth, "get_mfa_enabled", return_value=recover), \
+                        patch.object(account_export, "_enroll_totp", side_effect=[
+                            ("fast-secret", "fast-enrollment"), ("slow-secret", "slow-enrollment"),
+                        ]) as enroll, \
+                        patch.object(account_export.pyotp, "TOTP") as totp:
+                    totp.return_value.now.return_value = "123456"
+                    result = registration.run_registration(email, "Test User", "1995-01-01", otp_code="123456")
+            credentials = db.get_account_credentials(email)
+            self.assertEqual(db.get_account_by_email(email)["access_token"], "fresh-at")
+            self.assertEqual(factory.call_args_list[1].kwargs["proxy"], session.proxy)
+            self.assertTrue(factory.call_args_list[1].kwargs["server_device_id"])
+            self.assertEqual(reauth.device_id, "server-device")
+            session.post.assert_called_once()
+            self.assertTrue(session.closed)
+            self.assertTrue(reauth.closed)
+            if recover:
+                self.assertTrue(result["success"], result)
+                self.assertFalse(result["partial"])
+                self.assertEqual(credentials["totp_secret"], "fast-secret")
+                self.assertIsNone(credentials["pending_tfa_secret"])
+                self.assertEqual(enroll.call_count, 1)
+                reauth.post.assert_not_called()
+            else:
+                self.assertTrue(result["partial"], result)
+                self.assertFalse(result["success"])
+                self.assertEqual(result["registration"]["twofa_status"], "failed")
+                self.assertIsNone(credentials["totp_secret"])
+                self.assertEqual(credentials["pending_tfa_secret"], "slow-secret")
+                self.assertEqual(enroll.call_count, 2)
+                reauth.post.assert_called_once()
 
     def test_registration_fast_2fa_headers_respect_account_kind_and_observation_boundaries(self):
         import core.openai.account.account_export as account_export
@@ -1459,12 +1876,12 @@ class RegistrationPipelineTests(unittest.TestCase):
     def test_rejected_password_is_not_retried_or_overwritten_after_otp_login(self):
         account_id = db.insert_account(email="user@example.com", access_token="old-token",
             extra={"registration_password": "rejected-old-password"})
-        rejection = registration.PasswordRejectedError("incorrect password", {
+        rejection = openai_auth.PasswordRejectedError("incorrect password", {
             "page": {"type": "email_otp"}, "continue_url": "/email-verification",
         })
         with self._pipeline({"continue_url": "https://chatgpt.com/api/auth/callback/openai"}, kind="existing"), \
-                patch.object(registration, "verify_login_password", side_effect=rejection) as password, \
-                patch.object(registration, "request_login_otp", return_value=rejection.result):
+                patch.object(openai_auth, "verify_login_password", side_effect=rejection) as password, \
+                patch.object(openai_auth, "request_login_otp", return_value=rejection.result):
             result = self._run()
         self.assertTrue(result["success"])
         self.assertEqual(result["account_id"], account_id)
@@ -1696,6 +2113,7 @@ class RegistrationPipelineTests(unittest.TestCase):
                 patch.object(registration._twofa_cfg, "ENABLE_2FA", True), \
                 patch.object(registration, "get_mfa_enabled", return_value=False) as mfa_spy, \
                 patch.object(registration, "setup_2fa_inline", side_effect=RuntimeError("recent_auth_required")) as inline_spy, \
+                patch.object(registration, "initialize_server_device", return_value=reauth_session.device_id), \
                 patch.object(registration, "setup_2fa", return_value="slow-secret") as slow_spy:
             db.insert_account(
                 email="user@example.com", access_token="old-token",
@@ -1871,7 +2289,7 @@ class RegistrationPipelineTests(unittest.TestCase):
                 "page": {"type": "login_password"},
                 "continue_url": "https://auth.openai.com/log-in/password"},
         ), patch.object(
-            registration, "verify_login_password",
+            openai_auth, "verify_login_password",
             side_effect=requests.ConnectionError("connection reset"),
         ) as verify, patch.object(
             registration, "settle_email_on_failure", return_value=True,
@@ -2092,7 +2510,7 @@ class RegistrationPipelineTests(unittest.TestCase):
         with self._pipeline({"continue_url": "https://chatgpt.com/api/auth/callback/openai"}) as (session, _), \
                 patch.object(registration, "wait_for_otp", return_value="123456"), \
                 patch.object(registration, "_finalize_registration_session", finalize), \
-                patch.object(registration, "follow_oauth_callback", return_value="https://chatgpt.com/"), \
+                patch.object(account_export, "follow_oauth_callback", return_value="https://chatgpt.com/"), \
                 patch.object(session, "get", return_value=response) as get, \
                 patch.object(registration.time, "sleep"):
             self._run_one_job(job["id"], "session-warning")
@@ -2424,6 +2842,7 @@ class ClientAuthSessionClassificationPipelineTests(unittest.TestCase):
             stack.enter_context(patch.object(registration, "BrowserSession", side_effect=session_factory))
             stack.enter_context(patch.object(registration, "registration_preflight", return_value=None))
             stack.enter_context(patch.object(registration, "human_delay", return_value=None))
+            stack.enter_context(patch.object(account_export, "human_delay", return_value=None))
             stack.enter_context(patch.object(registration, "wait_for_otp", return_value="123456"))
             stack.enter_context(patch.object(registration, "generate_registration_password", return_value="Generated-Pass-1!"))
             stack.enter_context(patch.object(registration, "settle_email_on_failure", return_value=True))
@@ -2749,6 +3168,18 @@ class ClientAuthSessionClassificationPipelineTests(unittest.TestCase):
         self.assertNotIn("content-type", rej_posts[4][1])
         self.assertEqual(rej_posts[4][1]["openai-auth-page"], "login-ap-1")
         self.assertEqual(rej_posts[6][1]["openai-auth-page"], "rej-ap-2")
+        passwordless_headers = rej_posts[4][1]
+        self.assertNotIn("traceparent", passwordless_headers)
+        self.assertNotIn("tracestate", passwordless_headers)
+        self.assertFalse(any(name.lower().startswith("x-datadog-") for name in passwordless_headers))
+        for index in (2, 6):
+            self.assertIn("traceparent", rej_posts[index][1])
+            self.assertIn("tracestate", rej_posts[index][1])
+            self.assertIn("x-datadog-trace-id", rej_posts[index][1])
+            self.assertEqual(passwordless_headers["x-openai-document-navigation-id"],
+                             rej_posts[index][1]["x-openai-document-navigation-id"])
+            self.assertNotEqual(passwordless_headers["x-access-flow-invocation-id"],
+                                rej_posts[index][1]["x-access-flow-invocation-id"])
 
         # 3) 直接落到 /log-in（不走 dump）且本地已有密码时，同样优先 verify_login_password 且不预先 send_email_otp。
         db.insert_account(
@@ -2894,6 +3325,15 @@ class ClientAuthSessionClassificationPipelineTests(unittest.TestCase):
         self.assertIn("/api/accounts/passwordless/send-otp", post_paths)
         self.assertEqual(posts[2][1]["openai-auth-page"], "otp-ap-1")
         self.assertEqual(posts[4][1]["openai-auth-page"], "otp-ap-2")
+        passwordless_headers = posts[2][1]
+        self.assertNotIn("traceparent", passwordless_headers)
+        self.assertNotIn("tracestate", passwordless_headers)
+        self.assertFalse(any(name.lower().startswith("x-datadog-") for name in passwordless_headers))
+        self.assertIn("traceparent", posts[4][1])
+        self.assertEqual(passwordless_headers["x-openai-document-navigation-id"],
+                         posts[4][1]["x-openai-document-navigation-id"])
+        self.assertNotEqual(passwordless_headers["x-access-flow-invocation-id"],
+                            posts[4][1]["x-access-flow-invocation-id"])
 
     def test_authorize_probe_transport_failures_retry_but_http_errors_end_the_round(self):
         cases = (

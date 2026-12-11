@@ -20,7 +20,7 @@ from core.infra import job_context
 from core.infra.job_context import StopRequested
 from core.openai.register.registration_geo import RegistrationGeoError, validate_session_geo
 from core.openai.register import registration_preflight as registration_preflight_module
-from core.openai.register.registration_preflight import registration_preflight
+from core.openai.register.registration_preflight import initialize_server_device, registration_preflight
 from core.openai.transport.session import BrowserSession
 
 
@@ -129,6 +129,49 @@ def _cookie(raw, value="server-device", domain="chatgpt.com"):
 
 
 class RegistrationPreflightTests(unittest.TestCase):
+    def test_initialize_device_without_geo_trace_or_formal_handshake(self):
+        with _session(_cookie) as (session, transports):
+            raw = transports[0]
+            with patch.object(raw, "get", wraps=raw.get) as get:
+                self.assertIsNone(initialize_server_device(session))
+            self.assertEqual(session.device_id, "server-device")
+            self.assertEqual(session.get_server_device_id(), "server-device")
+            self.assertFalse(session.geo_frozen)
+            self.assertEqual([call.args[0] for call in get.call_args_list],
+                             ["https://chatgpt.com/api/auth/csrf"])
+
+    def test_initialize_device_failure_exhausts_without_trace_or_binding(self):
+        with _session(lambda _: _Response(status=403)) as (session, transports):
+            with self.assertRaisesRegex(RuntimeError, "3 次 warmup"):
+                initialize_server_device(session)
+            self.assertEqual(session.device_id, "")
+            self.assertEqual(len(transports), 3)
+            self.assertEqual([raw.trace_calls for raw in transports], [0, 0, 0])
+            self.assertEqual([raw.warmup_calls for raw in transports], [1, 1, 1])
+            self.assertTrue(all(raw.closed for raw in transports[:-1]))
+
+    def test_initialize_device_stop_after_response_does_not_bind_received_cookie(self):
+        received = False
+
+        def warmup(raw):
+            nonlocal received
+            response = _cookie(raw)
+            received = True
+            return response
+
+        def check_stop():
+            if received:
+                raise StopRequested("stopped")
+
+        with _session(warmup) as (session, transports), patch.object(
+            job_context, "check_stop_requested", side_effect=check_stop
+        ):
+            with self.assertRaises(StopRequested):
+                initialize_server_device(session)
+            self.assertEqual(session.get_server_device_id(), "server-device")
+            self.assertEqual(session.device_id, "")
+            self.assertEqual(transports[0].warmup_calls, 1)
+
     def test_success_binds_server_cookie_not_explicit_constructor_value(self):
         with _session(_cookie) as (session, _):
             self.assertEqual(session.device_id, "")
@@ -429,19 +472,23 @@ class RegistrationPreflightTests(unittest.TestCase):
             _cookie(raw)
             raise StopRequested("stopped")
 
-        with _session(stopped) as (session, _):
-            with self.assertRaises(StopRequested):
-                registration_preflight(session)
-            self.assertEqual(session.device_id, "")
+        for initialize in (registration_preflight, initialize_server_device):
+            with self.subTest(initialize=initialize.__name__), _session(stopped) as (session, _):
+                with self.assertRaises(StopRequested):
+                    initialize(session)
+                self.assertEqual(session.device_id, "")
 
     def test_stop_before_network_leaves_uninitialized_identity(self):
-        with _session(_cookie) as (session, _), patch.object(
-            job_context, "check_stop_requested", side_effect=StopRequested("stopped")
-        ):
-            with self.assertRaises(StopRequested):
-                registration_preflight(session)
-            self.assertEqual(session.get_server_device_id(), "")
-            self.assertEqual(session.device_id, "")
+        for initialize in (registration_preflight, initialize_server_device):
+            with self.subTest(initialize=initialize.__name__), _session(_cookie) as (session, transports), patch.object(
+                job_context, "check_stop_requested", side_effect=StopRequested("stopped")
+            ):
+                with self.assertRaises(StopRequested):
+                    initialize(session)
+                self.assertEqual(session.get_server_device_id(), "")
+                self.assertEqual(session.device_id, "")
+                self.assertEqual(transports[0].trace_calls, 0)
+                self.assertEqual(transports[0].warmup_calls, 0)
 
     def test_legacy_preflight_keeps_explicit_identity_and_cookie_exports(self):
         with _session(_cookie, server=False) as (session, _):

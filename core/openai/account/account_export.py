@@ -19,11 +19,12 @@ import threading
 from urllib.parse import urlencode, urljoin, urlparse
 
 import pyotp
-from requests.exceptions import TooManyRedirects
+from requests.exceptions import HTTPError, TooManyRedirects
 
-from core.openai.transport.session import BrowserSession, HeaderProfile, attach_sentinel_credentials
+from core.openai.transport.session import BrowserSession, HeaderProfile, attach_sentinel_credentials, reset_retryable_circuit
 from core.infra.humanize import delay as human_delay
 from core.infra.http_diagnostics import exception_summary, safe_url
+from core.infra.job_context import StopRequested, check_stop_requested
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +224,8 @@ def _header_get_case_insensitive(headers, name: str) -> str:
 def follow_oauth_callback(
     session: BrowserSession, continue_url: str, referer: str = "https://auth.openai.com/about-you",
     *, user_initiated: bool = True, include_high_entropy: bool = False,
-    raise_for_status: bool = False,
+    raise_for_status: bool = False, personal_workspace: bool = False,
+    preserve_fetch_user_on_redirects: bool = False,
 ) -> str:
     """
     步骤12.5: 跟随 create_account 返回的 continue_url，完成 OAuth 回调。
@@ -241,14 +243,15 @@ def follow_oauth_callback(
     if not continue_url:
         raise ValueError("continue_url 为空，无法完成 OAuth 回调")
 
-    from core.openai.auth.openai_auth import extract_workspace_id, select_workspace_continue_url
+    from core.openai.auth.openai_auth import (
+        extract_workspace_id, extract_personal_workspace_id, select_workspace_continue_url,
+    )
 
     logger.info("[OAuth回调] 跟随 continue_url 完成 OAuth 回调...")
     current_url = continue_url
+    hop_user_initiated = bool(user_initiated)
     resp = None
     for redirect_count in range(31):
-        # 仅首跳携带调用入口指定的 user_initiated；3xx/选区后续跳固定关闭。
-        hop_user_initiated = bool(user_initiated) if redirect_count == 0 else False
         if _is_chatgpt_url(current_url):
             headers = session.get_chatgpt_navigate_headers(
                 referer=referer, user_initiated=hop_user_initiated,
@@ -272,6 +275,8 @@ def follow_oauth_callback(
             if redirect_count == 30:
                 raise TooManyRedirects("OAuth callback 重定向超过 30 次")
             current_url = urljoin(current_url, location)
+            if not preserve_fetch_user_on_redirects:
+                hop_user_initiated = False
             continue
 
         effective_url = str(getattr(resp, "url", "") or current_url)
@@ -279,11 +284,12 @@ def follow_oauth_callback(
         if status_code == 200 and "/workspace" in effective_path:
             if redirect_count == 30:
                 raise TooManyRedirects("OAuth callback 重定向超过 30 次")
-            workspace_id = extract_workspace_id(
-                session,
-                url=effective_url,
-                html_text=str(getattr(resp, "text", "") or ""),
-            )
+            if personal_workspace:
+                workspace_id = extract_personal_workspace_id(session)
+            else:
+                workspace_id = extract_workspace_id(
+                    session, url=effective_url, html_text=str(getattr(resp, "text", "") or ""),
+                )
             if not workspace_id:
                 raise RuntimeError("OAuth 回调落入 /workspace 页面但无法提取 workspace_id")
             select_referer = effective_url if effective_url.startswith("https://auth.openai.com") else "https://auth.openai.com/"
@@ -291,8 +297,9 @@ def follow_oauth_callback(
                 session,
                 workspace_id,
                 referer=select_referer,
-                include_high_entropy=include_high_entropy,
+                **({"require_personal": True} if personal_workspace else {}),
             )
+            hop_user_initiated = False
             continue
         break
 
@@ -356,6 +363,51 @@ def fetch_session(session: BrowserSession, *, include_high_entropy: bool = False
         f"plan={account.get('planType')}, mfa={user.get('mfa')}"
     )
     return data
+
+
+class AuthSessionError(RuntimeError):
+    def __init__(self, message: str, stage: str):
+        super().__init__(message)
+        self.stage = stage
+
+
+def complete_auth_session(
+    session: BrowserSession, continue_url: str, *, referer: str,
+    user_initiated: bool = True, include_high_entropy: bool = False,
+    personal_workspace: bool = False, session_attempts: int = 1,
+    post_auth_delay: bool = False,
+    preserve_fetch_user_on_redirects: bool = False,
+) -> tuple[dict, str]:
+    """回调仅启动一次；各入口只改变回调选区规则与 session 读取预算。"""
+    if not str(continue_url or "").strip():
+        raise AuthSessionError("缺少 continue_url，无法完成 OAuth 回调", "callback")
+    check_stop_requested()
+    try:
+        follow_oauth_callback(
+            session, continue_url, referer=referer, user_initiated=user_initiated,
+            include_high_entropy=include_high_entropy, raise_for_status=True,
+            personal_workspace=personal_workspace,
+            preserve_fetch_user_on_redirects=preserve_fetch_user_on_redirects,
+        )
+    except (StopRequested, TooManyRedirects, ValueError):
+        raise
+    except Exception as exc:
+        raise AuthSessionError(f"OAuth 回调失败：{exception_summary(exc)}", "callback") from exc
+    if post_auth_delay:
+        human_delay("post_auth")
+    for attempt in range(1, session_attempts + 1):
+        check_stop_requested()
+        try:
+            info = fetch_session(session, include_high_entropy=include_high_entropy)
+        except (StopRequested, TooManyRedirects):
+            raise
+        except Exception as exc:
+            if attempt == session_attempts:
+                raise AuthSessionError(f"拉取 Session Token 重试耗尽：{exception_summary(exc)}", "session") from exc
+            reset_retryable_circuit(session)
+            time.sleep(2.0 ** (attempt - 1))
+        else:
+            return info, info["accessToken"]
 
 
 def _clear_twofa_session_circuit(
@@ -603,7 +655,7 @@ def _validate_twofa_otp_with_retry(
     code: str,
     sentinel_header: str | None = None,
     so_header: str | None = None,
-) -> str:
+) -> dict:
     """只重试无业务拒绝的 403/429；复用当前 email_otp_validate 凭据。"""
     from config import twofa as cfg
     attempts = max(1, min(8, int(getattr(cfg, "TWOFA_REAUTH_MAX_ATTEMPTS", 3) or 3)))
@@ -632,8 +684,8 @@ def _validate_reauth_otp(
     code: str,
     sentinel_header: str | None = None,
     so_header: str | None = None,
-) -> str:
-    """提交邮箱 OTP 验证，返回 callback continue_url。"""
+) -> dict:
+    """提交邮箱 OTP，保留完整认证状态供登录或查活入口消费。"""
     url = "https://auth.openai.com/api/accounts/email-otp/validate"
     headers = session.get_auth_headers(referer="https://auth.openai.com/email-verification")
     if sentinel_header:
@@ -648,30 +700,10 @@ def _validate_reauth_otp(
         raise _otp_request_error(resp)
     resp.raise_for_status()
     data = resp.json()
-    continue_url = data.get("continue_url")
-    if not continue_url:
-        raise RuntimeError("OTP 验证响应缺少 continue_url")
-    return continue_url
+    from core.openai.auth.openai_auth import _sync_auth_page_from_data
+    _sync_auth_page_from_data(session, data)
+    return data
 
-def _exchange_new_token(session: BrowserSession, continue_url: str) -> str:
-    """
-    步骤5: 跟随 continue_url 完成回调，再次拉 /api/auth/session 拿到新 accessToken
-    （此时 token 内嵌的 pwd_auth_time 是新鲜的，2FA enroll 才会接受）。
-    """
-    logger.info("[2FA] 跟随 continue_url，刷新 session-token cookie...")
-    follow_oauth_callback(
-        session,
-        continue_url,
-        referer="https://auth.openai.com/email-verification",
-        user_initiated=True,
-        raise_for_status=True,
-    )
-
-    # 拿新的 accessToken
-    new_session = fetch_session(session)
-    new_token = new_session["accessToken"]
-    logger.info("[2FA] 已获取重认证后的新 accessToken")
-    return new_token
 
 
 def _build_mfa_post_headers(
@@ -730,7 +762,7 @@ def _activate_totp(
     include_high_entropy: bool = False,
 ) -> bool:
     """
-    步骤7: 用 secret 生成 6 位 TOTP 码，激活 2FA。
+    步骤7: 用 secret 生成 6 位 TOTP 码，仅接受 HTTP 200，不校验响应 JSON。
     """
     url = "https://chatgpt.com/backend-api/accounts/mfa/user/activate_enrollment"
     headers = _build_mfa_post_headers(
@@ -749,6 +781,7 @@ def _activate_totp(
     if resp.status_code != 200:
         logger.error("[2FA] activate 失败，status=%s", resp.status_code)
         resp.raise_for_status()
+        raise HTTPError(f"TOTP 激活失败: HTTP {resp.status_code}", response=resp)
     return True
 
 
@@ -770,6 +803,8 @@ def _verify_mfa_after_activation(
             logger.info("[2FA] activation 后 mfa_info 确认已启用")
         else:
             logger.warning("[2FA] activation HTTP 200，但 mfa_info 仍报告未启用")
+    except StopRequested:
+        raise
     except Exception as exc:
         logger.warning("[2FA] activation HTTP 200，但 mfa_info 复核失败: %s", exception_summary(exc))
 
@@ -838,15 +873,10 @@ def setup_2fa(
 
     # 独立补设先用账号现有 AT；注册回退不启用该分支，避免改变注册快路径边界。
     from core.openai.auth.openai_auth import (
-        get_auth_step,
-        get_auth_continue_url,
-        get_mfa_enabled,
-        probe_registration_state,
-        request_login_otp,
-        request_sentinel_token,
-        build_sentinel_header,
-        verify_login_password,
+        get_mfa_enabled, probe_registration_state, request_login_otp,
+        request_sentinel_token, build_sentinel_header,
     )
+    from core.openai.auth.existing_login import continue_existing_login
 
     if try_existing_access_token and access_token:
         try:
@@ -865,6 +895,8 @@ def setup_2fa(
             _activate_totp(session, access_token, secret, session_id)
             _verify_mfa_after_activation(session, access_token)
             return secret
+        except StopRequested:
+            raise
         except Exception as exc:
             logger.warning("[2FA] 现有 access token 的 MFA 尝试失败，回退慢路径：%s: %s",
                            type(exc).__name__, str(exc)[:180])
@@ -876,99 +908,65 @@ def setup_2fa(
             authenticated_bootstrap(session, access_token, strict=False)
             human_delay("navigate")
             logger.info("[2FA] accessToken 可选预热流程结束")
+        except StopRequested:
+            raise
         except Exception as exc:
             logger.warning("[2FA] accessToken 预热失败，继续重认证：%s: %s", type(exc).__name__, str(exc)[:180])
         finally:
             _clear_twofa_session_circuit(session, source="可选预热")
 
 
-    logger.info("[2FA] 阶段1：发起 OSS 式重认证")
+    logger.info("[2FA] 阶段1：发起密码重认证")
     reauth_otp_after_ts = time.time()
     auth_url = _trigger_reauth_with_retry(session, email)
     human_delay("api")
-    landing_url = _follow_reauth_with_retry(session, auth_url)
+    _follow_reauth_with_retry(session, auth_url)
     logger.info("[2FA] 重认证落点已获取")
 
     state = probe_registration_state(session, email, strict=True)
-    continue_url = get_auth_continue_url(state)
-    if not continue_url:
-        raise RuntimeError("重认证授权响应缺少有效 continue_url")
 
-    while True:
-        step = get_auth_step(state)
-        if step == "password":
-            if not str(password or "").strip():
-                raise RuntimeError("服务端要求密码验证，但账号没有已保存的 OpenAI 登录密码")
-            state = verify_login_password(
-                session, str(password).strip(), header_profile=HeaderProfile.STANDARD,
-            )
-            continue_url = get_auth_continue_url(state)
-            if not continue_url:
-                raise RuntimeError("密码验证响应缺少有效 continue_url")
-            next_step = get_auth_step(state)
-            if next_step == "otp":
-                if otp_code is None:
-                    state = request_login_otp(session, state, resend=False)
-                    continue_url = get_auth_continue_url(state)
-            elif next_step != "callback":
-                raise RuntimeError(f"密码验证后的认证落点不支持: step={next_step}")
-            continue
-
-        if step == "otp":
-            if bool(state.get("otp_delivery_required")) and otp_code is None:
-                state = request_login_otp(session, state, resend=False)
-                continue_url = get_auth_continue_url(state)
-            if otp_code is None:
-                if _email_cfg.USE_EMAIL_SERVICE:
-                    from core.mail.email_provider import wait_for_otp
-                    logger.info("[2FA] 等待当前重认证 challenge 的邮箱 OTP")
-                    try:
-                        otp_code = wait_for_otp(email, after_ts=reauth_otp_after_ts, direct=True)
-                    except Exception as first_wait_exc:
-                        logger.warning("[2FA] 当前 challenge 取码超时，按既有策略重发：%s: %s",
-                                       type(first_wait_exc).__name__, str(first_wait_exc)[:180])
-                        reauth_otp_after_ts = time.time()
-                        state = request_login_otp(session, state, resend=True)
-                        broad_after_ts = max(0.0, reauth_otp_after_ts - 120.0)
-                        otp_code = wait_for_otp(email, after_ts=broad_after_ts, direct=True)
-                else:
-                    otp_code = input(">>> 2FA 验证码: ").strip()
-
-            otp_proof = request_sentinel_token(session, "email_otp_validate")
-            otp_header, otp_so_header = build_sentinel_header(
-                session, otp_proof, "email_otp_validate",
-            )
-            human_delay("otp_input")
-            try:
-                continue_url = _validate_twofa_otp_with_retry(
-                    session, otp_code, otp_header, otp_so_header,
-                )
-            except Exception as first_exc:
-                status_code = getattr(getattr(first_exc, "response", None), "status_code", None)
-                if status_code != 401 or not bool(getattr(_email_cfg, "USE_EMAIL_SERVICE", False)):
-                    raise
+    def validate_otp(state: dict, after_ts: float, code: str | None) -> dict:
+        if code is None:
+            if _email_cfg.USE_EMAIL_SERVICE:
                 from core.mail.email_provider import wait_for_otp
-                fresh_otp = wait_for_otp(
-                    email, after_ts=reauth_otp_after_ts,
-                    settle_seconds=max(8, int(getattr(_email_cfg, "OTP_SETTLE_SECONDS", 5) or 5)),
-                    direct=True,
-                )
-                otp_code = fresh_otp
-                continue_url = _validate_twofa_otp_with_retry(
-                    session, otp_code, otp_header, otp_so_header,
-                )
-            state = {"continue_url": continue_url}
-            otp_code = None
-            continue
+                logger.info("[2FA] 等待当前重认证 challenge 的邮箱 OTP")
+                try:
+                    code = wait_for_otp(email, after_ts=after_ts, direct=True)
+                except StopRequested:
+                    raise
+                except Exception as exc:
+                    logger.warning("[2FA] 当前 challenge 取码失败，按既有策略重发：%s", exception_summary(exc))
+                    after_ts = time.time()
+                    request_login_otp(session, state, resend=True)
+                    code = wait_for_otp(email, after_ts=max(0.0, after_ts - 120.0), direct=True)
+            else:
+                code = input(">>> 2FA 验证码: ").strip()
+        proof = request_sentinel_token(session, "email_otp_validate")
+        header, so_header = build_sentinel_header(session, proof, "email_otp_validate")
+        human_delay("otp_input")
+        try:
+            return _validate_twofa_otp_with_retry(session, code, header, so_header)
+        except StopRequested:
+            raise
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            if status != 401 or not _email_cfg.USE_EMAIL_SERVICE:
+                raise
+            from core.mail.email_provider import wait_for_otp
+            fresh = wait_for_otp(
+                email, after_ts=after_ts,
+                settle_seconds=max(8, int(getattr(_email_cfg, "OTP_SETTLE_SECONDS", 5) or 5)), direct=True,
+            )
+            return _validate_twofa_otp_with_retry(session, fresh, header, so_header)
 
-        if step == "callback":
-            break
-        raise RuntimeError(f"重认证返回未知或不支持的认证落点: step={step}, url={safe_url(continue_url)}")
-
-    logger.info("[2FA] 正在交换重认证后的新 token")
-    new_token = _exchange_new_token(session, continue_url)
-    if not str(new_token or "").strip():
-        raise RuntimeError("重认证未取得有效新 access token")
+    result = continue_existing_login(
+        session, state, password=password or "", otp_after_ts=reauth_otp_after_ts,
+        otp_code=otp_code, reauth=True, validate_otp=validate_otp,
+        finalize=lambda url, referer: complete_auth_session(
+            session, url, referer=referer, personal_workspace=True,
+        ),
+    )
+    new_token = result.access_token
     if on_access_token is not None:
         on_access_token(str(new_token).strip())
     human_delay("api")

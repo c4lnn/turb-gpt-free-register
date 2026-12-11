@@ -19,6 +19,10 @@ _HIGH_ENTROPY = {
     "sec-ch-ua-full-version", "sec-ch-ua-full-version-list",
     "sec-ch-ua-platform-version", "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-model",
 }
+_NAVIGATION_ACCEPT = (
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,"
+    "*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+)
 
 
 def _session():
@@ -73,6 +77,7 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
                 account_export.follow_oauth_callback(
                     session, "https://auth.openai.com/authorize/continue", referer="https://auth.openai.com/",
                     user_initiated=False, include_high_entropy=include,
+                    preserve_fetch_user_on_redirects=True,
                 )
                 result = account_export.fetch_session(session, include_high_entropy=include)
                 self.assertEqual(result["accessToken"], "synthetic-token")
@@ -87,6 +92,7 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
                 for index, call in enumerate(session.get.call_args_list):
                     headers = CaseInsensitiveDict(call.kwargs["headers"])
                     self.assertEqual({key: value for key, value in headers.items() if key in _HIGH_ENTROPY}, expected)
+                    self.assertEqual(headers["accept"], _NAVIGATION_ACCEPT if index < 3 else "*/*")
                     self.assertEqual(headers["priority"], "u=0, i" if index < 3 else "u=1, i")
                     self.assertNotIn("sec-fetch-user", headers)
                     self.assertNotIn("traceparent", headers)
@@ -101,36 +107,122 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
                 self.assertEqual(nextauth_defaults["content-type"], "application/json")
                 self.assertFalse(_HIGH_ENTROPY.intersection(nextauth_defaults))
 
+    def test_callback_redirect_statuses_preserve_only_enabled_navigation_chains(self):
+        for direct in (False, True):
+            for status in (301, 302, 303, 307, 308):
+                for preserve in (False, True):
+                    with self.subTest(direct=direct, status=status, preserve=preserve):
+                        session = _session()
+                        auth_url = "https://auth.openai.com/authorize/continue"
+                        callback = "https://chatgpt.com/api/auth/callback/openai?code=synthetic"
+                        start = callback if direct else auth_url
+                        session.get.side_effect = (
+                            [] if direct else [SimpleNamespace(status_code=status, headers={"Location": callback})]
+                        ) + [
+                            SimpleNamespace(status_code=status, headers={"location": "/"}),
+                            SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+                            _response({"accessToken": "synthetic-token"}),
+                        ]
+
+                        info, token = account_export.complete_auth_session(
+                            session, start, referer="https://auth.openai.com/",
+                            include_high_entropy=True, preserve_fetch_user_on_redirects=preserve,
+                        )
+
+                        self.assertEqual(info["accessToken"], token)
+                        calls = session.get.call_args_list
+                        targets = ([auth_url] if not direct else []) + [callback, "https://chatgpt.com/"]
+                        self.assertEqual([call.args[0] for call in calls],
+                                         targets + ["https://chatgpt.com/api/auth/session"])
+                        for index, call in enumerate(calls):
+                            headers = CaseInsensitiveDict(call.kwargs["headers"])
+                            navigate = index < len(targets)
+                            self.assertEqual(headers.get("sec-fetch-user"),
+                                             "?1" if navigate and (index == 0 or preserve) else None)
+                            self.assertEqual(headers["sec-fetch-site"],
+                                             "same-origin" if (not direct and index == 0) or not navigate else "cross-site")
+                            self.assertEqual(headers["priority"], "u=0, i" if navigate else "u=1, i")
+                            self.assertTrue(_HIGH_ENTROPY.issubset(headers))
+                            self.assertNotIn("openai-auth-page", headers)
+                            if navigate:
+                                self.assertFalse(call.kwargs["allow_redirects"])
+                                self.assertEqual(call.kwargs.get("stream"),
+                                                 None if call.args[0] == auth_url else True)
+                            else:
+                                self.assertNotIn("content-type", headers)
+                        session.post.assert_not_called()
+
     def test_user_initiated_callback_and_workspace_select_headers(self):
-        session = _session()
-        session.session = SimpleNamespace(cookies={})
-        session.get.side_effect = [
-            SimpleNamespace(status_code=302, headers={"location": "https://auth.openai.com/workspace"}),
-            SimpleNamespace(status_code=200, headers={}, url="https://auth.openai.com/workspace",
-                            text='{"workspace_id":"ws-consumer"}'),
-            SimpleNamespace(status_code=302, headers={"location": "/"}),
-            SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
-        ]
-        session.post.return_value = SimpleNamespace(
-            status_code=200, headers={},
-            json=lambda: {"continue_url": "https://chatgpt.com/api/auth/callback/openai?code=ok"},
-        )
+        for include in (False, True):
+            for preserve in (False, True):
+                with self.subTest(include=include, preserve=preserve):
+                    session = _session()
+                    session.auth_page = "workspace-auth-page"
+                    session.session = SimpleNamespace(cookies={})
+                    auth_url = "https://auth.openai.com/authorize/continue?state=s"
+                    workspace = "https://auth.openai.com/workspace"
+                    callback = "https://chatgpt.com/api/auth/callback/openai?code=ok"
+                    session.get.side_effect = [
+                        SimpleNamespace(status_code=302, headers={"location": workspace}),
+                        SimpleNamespace(status_code=200, headers={}, url=workspace,
+                                        text='{"workspace_id":"ws-consumer"}'),
+                        SimpleNamespace(status_code=302, headers={"location": "/"}),
+                        SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+                        _response({"accessToken": "workspace-token"}),
+                    ]
+                    session.post.return_value = SimpleNamespace(
+                        status_code=200, headers={}, json=lambda: {"continue_url": callback},
+                    )
+                    requests = Mock()
+                    requests.attach_mock(session.get, "get")
+                    requests.attach_mock(session.post, "post")
 
-        account_export.follow_oauth_callback(
-            session, "https://auth.openai.com/authorize/continue?state=s",
-            referer="https://auth.openai.com/email-verification", user_initiated=True,
-        )
+                    account_export.complete_auth_session(
+                        session, auth_url, referer="https://auth.openai.com/email-verification",
+                        include_high_entropy=include, preserve_fetch_user_on_redirects=preserve,
+                    )
 
-        calls = session.get.call_args_list
-        self.assertEqual([c.kwargs["allow_redirects"] for c in calls], [False, False, False, False])
-        self.assertEqual([c.kwargs["headers"].get("sec-fetch-user") for c in calls], ["?1", None, None, None])
-        self.assertEqual([c.kwargs["headers"]["sec-fetch-site"] for c in calls],
-                         ["same-origin", "same-origin", "cross-site", "cross-site"])
-        self.assertEqual([c.kwargs.get("stream") for c in calls], [None, None, True, True])
-        post_headers = CaseInsensitiveDict(session.post.call_args.kwargs["headers"])
-        self.assertEqual(post_headers["origin"], "https://auth.openai.com")
-        self.assertEqual(post_headers["referer"], "https://auth.openai.com/workspace")
-        self.assertEqual(post_headers["sec-fetch-site"], "same-origin")
+                    self.assertEqual([(call[0], call.args[0]) for call in requests.mock_calls], [
+                        ("get", auth_url), ("get", workspace),
+                        ("post", "https://auth.openai.com/api/accounts/workspace/select"),
+                        ("get", callback), ("get", "https://chatgpt.com/"),
+                        ("get", "https://chatgpt.com/api/auth/session"),
+                    ])
+                    calls = session.get.call_args_list
+                    self.assertEqual([c.kwargs["allow_redirects"] for c in calls[:4]], [False] * 4)
+                    self.assertEqual([c.kwargs["headers"].get("sec-fetch-user") for c in calls],
+                                     ["?1", "?1" if preserve else None, None, None, None])
+                    self.assertEqual([c.kwargs["headers"]["sec-fetch-site"] for c in calls],
+                                     ["same-origin", "same-origin", "cross-site", "cross-site", "same-origin"])
+                    self.assertEqual([c.kwargs.get("stream") for c in calls], [None, None, True, True, None])
+                    for index, call in enumerate(calls):
+                        headers = CaseInsensitiveDict(call.kwargs["headers"])
+                        self.assertEqual(_HIGH_ENTROPY.intersection(headers), _HIGH_ENTROPY if include else set())
+                        self.assertEqual(headers["accept"], _NAVIGATION_ACCEPT if index < 4 else "*/*")
+                        self.assertEqual(headers["referer"], "https://auth.openai.com/email-verification"
+                                         if index < 4 else "https://chatgpt.com/")
+                        self.assertEqual(headers["priority"], "u=0, i" if index < 4 else "u=1, i")
+                        self.assertNotIn("openai-auth-page", headers)
+                    session_headers = CaseInsensitiveDict(calls[-1].kwargs["headers"])
+                    self.assertNotIn("content-type", session_headers)
+                    post = session.post.call_args
+                    self.assertEqual(json.loads(post.kwargs["data"]), {"workspace_id": "ws-consumer"})
+                    self.assertFalse(post.kwargs["allow_redirects"])
+                    post_headers = CaseInsensitiveDict(post.kwargs["headers"])
+                    self.assertEqual(post_headers["origin"], "https://auth.openai.com")
+                    self.assertEqual(post_headers["referer"], workspace)
+                    self.assertEqual(post_headers["sec-fetch-site"], "same-origin")
+                    self.assertEqual(post_headers["sec-fetch-mode"], "cors")
+                    self.assertEqual(post_headers["sec-fetch-dest"], "empty")
+                    self.assertEqual(post_headers["priority"], "u=1, i")
+                    self.assertEqual(post_headers["openai-auth-page"], "workspace-auth-page")
+                    self.assertEqual(post_headers["x-openai-document-navigation-id"], "synthetic-document")
+                    self.assertTrue(post_headers["x-access-flow-invocation-id"])
+                    self.assertEqual(post_headers["sec-ch-ua"], session.browser_profile["sec_ch_ua"])
+                    self.assertEqual(post_headers["sec-ch-ua-mobile"], "?0")
+                    self.assertEqual(post_headers["sec-ch-ua-platform"], '"Windows"')
+                    self.assertFalse(_HIGH_ENTROPY.intersection(post_headers))
+                    self.assertNotIn("sec-fetch-user", post_headers)
 
     def test_reauth_preserves_standard_csrf_signin_and_token_source(self):
         session = _session()
@@ -174,7 +266,7 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
                 session = _session()
                 session.post.return_value = _response({"continue_url": "https://chatgpt.com/callback"})
                 result = account_export._validate_reauth_otp(session, "012345", "validated-main", so_header)
-                self.assertEqual(result, "https://chatgpt.com/callback")
+                self.assertEqual(result, {"continue_url": "https://chatgpt.com/callback"})
                 headers = CaseInsensitiveDict(session.post.call_args.kwargs["headers"])
                 self.assertEqual(headers["referer"], "https://auth.openai.com/email-verification")
                 self.assertEqual(headers["origin"], "https://auth.openai.com")

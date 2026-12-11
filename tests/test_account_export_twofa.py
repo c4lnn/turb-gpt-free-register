@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from requests import Response
-from requests.exceptions import HTTPError
+from requests.exceptions import ConnectionError, HTTPError
 
 import core.openai.account.account_export as account_export
 import core.openai.auth.openai_auth as openai_auth
 from core.openai.transport.session import HeaderProfile
+from core.infra.job_context import StopRequested
+from core.openai.auth.existing_login import LoginFlowError
+from core.openai.transport.session import BrowserSession
 
 class _CircuitSession:
     def __init__(self):
@@ -72,7 +76,7 @@ class _ReauthSession(_CircuitSession):
         return {"referer": referer}
 
     def get_auth_headers(self, referer="", *, include_high_entropy=False, accept="application/json",
-                         header_profile=HeaderProfile.STANDARD):
+                         header_profile=HeaderProfile.STANDARD, include_trace=True):
         return {
             "referer": referer,
             "x-openai-document-navigation-id": self.document_navigation_id,
@@ -101,7 +105,142 @@ class _ReauthSession(_CircuitSession):
             raise response
         return response
 
+def _activation_response(status, body=b"{}"):
+    response = Response()
+    response.status_code = status
+    response.url = "https://chatgpt.com/backend-api/accounts/mfa/user/activate_enrollment"
+    response.headers["X-Activation-Test"] = "fixture"
+    response._content = body
+    return response
+
+
 class AccountExportTwofaTests(unittest.TestCase):
+    def test_activation_rejects_non_200_without_http_error(self):
+        for status in (201, 204, 301, 302, 303, 307, 308):
+            response = _activation_response(status, b'{"secret":"fixture-sensitive"}')
+            response.url += "?state=fixture-sensitive"
+            response.headers["Set-Cookie"] = "fixture-sensitive"
+            session = Mock()
+            session.get_chatgpt_headers.return_value = {}
+            session.post.return_value = response
+            with self.subTest(status=status), patch.object(account_export.pyotp, "TOTP") as totp:
+                totp.return_value.now.return_value = "123456"
+                with self.assertRaises(HTTPError) as caught:
+                    account_export._activate_totp(session, "fixture-at", "fixture-secret", "fixture-enrollment")
+            self.assertIs(caught.exception.response, response)
+            self.assertEqual(caught.exception.response.status_code, status)
+            self.assertEqual(caught.exception.response.headers["X-Activation-Test"], "fixture")
+            self.assertIn(str(status), str(caught.exception))
+            self.assertNotIn("fixture-sensitive", str(caught.exception))
+            session.post.assert_called_once()
+
+    def test_activation_preserves_original_http_error_and_response(self):
+        for status in (400, 401, 403, 429, 500, 502):
+            response = _activation_response(status)
+            with self.assertRaises(HTTPError) as original:
+                response.raise_for_status()
+            session = Mock()
+            session.get_chatgpt_headers.return_value = {}
+            session.post.return_value = response
+            with self.subTest(status=status), \
+                    patch.object(response, "raise_for_status", side_effect=original.exception), \
+                    patch.object(account_export.pyotp, "TOTP") as totp:
+                totp.return_value.now.return_value = "123456"
+                with self.assertRaises(HTTPError) as caught:
+                    account_export._activate_totp(session, "fixture-at", "fixture-secret", "fixture-enrollment")
+            self.assertIs(caught.exception, original.exception)
+            self.assertIs(caught.exception.response, response)
+            self.assertEqual(caught.exception.response.headers["X-Activation-Test"], "fixture")
+            session.post.assert_called_once()
+
+    def test_inline_activation_accepts_http_200_regardless_of_body(self):
+        secret = "JBSWY3DPEHPK3PXP"
+        for body in (b"", b"not-json", b"[]", b"{}", b'{"success":true}', b'{"success":false}'):
+            session = Mock()
+            session.get_chatgpt_headers.return_value = {}
+            session.post.return_value = _activation_response(200, body)
+            pending = []
+            with self.subTest(body=body), \
+                    patch.object(account_export, "_enroll_totp", return_value=(secret, "fixture-enrollment")), \
+                    patch.object(account_export, "human_delay"), \
+                    patch.object(account_export.pyotp, "TOTP") as totp, \
+                    patch.object(openai_auth, "get_mfa_enabled", return_value=True):
+                totp.return_value.now.return_value = "123456"
+                result = account_export.setup_2fa_inline(session, "fixture-at", on_pending_secret=pending.append)
+            self.assertEqual(result, secret)
+            self.assertEqual(pending, [secret])
+            session.post.assert_called_once()
+
+    def test_inline_activation_diagnostics_do_not_reject_200_but_propagate_stop(self):
+        response = _activation_response(502)
+        response.url = "https://chatgpt.com/backend-api/accounts/mfa_info"
+        outcomes = (
+            False, ConnectionError("fixture network failure"),
+            HTTPError("fixture HTTP failure", response=response), StopRequested("fixture-stop"),
+        )
+        secret = "JBSWY3DPEHPK3PXP"
+        for outcome in outcomes:
+            session = Mock()
+            session.get_chatgpt_headers.return_value = {}
+            session.post.return_value = _activation_response(200)
+            pending = []
+            with self.subTest(outcome=type(outcome).__name__), \
+                    patch.object(account_export, "_enroll_totp", return_value=(secret, "fixture-enrollment")), \
+                    patch.object(account_export, "human_delay"), \
+                    patch.object(account_export.pyotp, "TOTP") as totp, \
+                    patch.object(openai_auth, "get_mfa_enabled", return_value=False,
+                                 side_effect=outcome if isinstance(outcome, BaseException) else None):
+                totp.return_value.now.return_value = "123456"
+                if isinstance(outcome, StopRequested):
+                    with self.assertRaises(StopRequested) as caught:
+                        account_export.setup_2fa_inline(session, "fixture-at", on_pending_secret=pending.append)
+                    self.assertIs(caught.exception, outcome)
+                else:
+                    self.assertEqual(account_export.setup_2fa_inline(
+                        session, "fixture-at", on_pending_secret=pending.append,
+                    ), secret)
+            self.assertEqual(pending, [secret])
+            session.post.assert_called_once()
+
+    def test_existing_at_activation_failure_reauthenticates_and_preserves_new_credentials(self):
+        for status in (200, 302):
+            response = _activation_response(status)
+            session = _CircuitSession()
+            session.get_chatgpt_headers = Mock(side_effect=lambda **_kwargs: {})
+            session.post = Mock(side_effect=[_activation_response(204), response])
+            pending, tokens = [], []
+            with self.subTest(reauth_activation_status=status), \
+                    patch.object(openai_auth, "get_mfa_enabled", return_value=False), \
+                    patch.object(account_export, "_enroll_totp", side_effect=[
+                        ("old-secret", "old-enrollment"), ("new-secret", "new-enrollment"),
+                    ]), \
+                    patch.object(account_export, "_trigger_reauth_with_retry", return_value="auth-url"), \
+                    patch.object(account_export, "_follow_reauth_with_retry"), \
+                    patch.object(openai_auth, "probe_registration_state", return_value={}), \
+                    patch("core.openai.auth.existing_login.continue_existing_login",
+                          return_value=SimpleNamespace(access_token="fresh-at")), \
+                    patch("core.openai.auth.chatgpt_bootstrap.authenticated_bootstrap"), \
+                    patch.object(account_export, "human_delay"), \
+                    patch.object(account_export.pyotp, "TOTP") as totp:
+                totp.return_value.now.return_value = "123456"
+                if status == 200:
+                    self.assertEqual(account_export.setup_2fa(
+                        session, "user@example.test", access_token="old-at", try_existing_access_token=True,
+                        on_pending_secret=pending.append, on_access_token=tokens.append,
+                    ), "new-secret")
+                else:
+                    with self.assertRaises(HTTPError) as caught:
+                        account_export.setup_2fa(
+                            session, "user@example.test", access_token="old-at", try_existing_access_token=True,
+                            on_pending_secret=pending.append, on_access_token=tokens.append,
+                        )
+                    self.assertIs(caught.exception.response, response)
+            self.assertEqual(tokens, ["fresh-at"])
+            self.assertEqual(pending, ["old-secret", "new-secret"])
+            self.assertEqual(session.post.call_count, 2)
+            self.assertEqual(session.post.call_args_list[0].kwargs["headers"]["authorization"], "Bearer old-at")
+            self.assertEqual(session.post.call_args_list[1].kwargs["headers"]["authorization"], "Bearer fresh-at")
+
 
     def test_callback_user_activation_is_explicit_and_defaults_are_preserved(self):
         from types import SimpleNamespace
@@ -162,18 +301,24 @@ class AccountExportTwofaTests(unittest.TestCase):
             self.assertNotIn("sec-fetch-user", call.kwargs["headers"])
 
     def test_registration_callback_retains_redirect_limit(self):
-        from types import SimpleNamespace
         from requests.exceptions import TooManyRedirects
-        from core.openai.transport.session import BrowserSession
 
-        session = BrowserSession.__new__(BrowserSession)
-        session.browser_profile = {}
-        session.get = Mock(return_value=SimpleNamespace(status_code=302, headers={"location": "/loop"}))
-        with self.assertRaises(TooManyRedirects):
-            account_export.follow_oauth_callback(
-                session, "https://chatgpt.com/loop", referer="https://auth.openai.com/", user_initiated=False,
-            )
-        self.assertEqual(session.get.call_count, 31)
+        for preserve in (False, True):
+            with self.subTest(preserve=preserve):
+                session = BrowserSession.__new__(BrowserSession)
+                session.browser_profile = {}
+                session.get = Mock(return_value=SimpleNamespace(status_code=302, headers={"location": "/loop"}))
+                with patch.object(account_export, "fetch_session") as fetch:
+                    with self.assertRaises(TooManyRedirects):
+                        account_export.complete_auth_session(
+                            session, "https://chatgpt.com/loop", referer="https://auth.openai.com/",
+                            preserve_fetch_user_on_redirects=preserve,
+                        )
+                self.assertEqual(session.get.call_count, 31)
+                self.assertEqual([call.kwargs["headers"].get("sec-fetch-user")
+                                  for call in session.get.call_args_list],
+                                 ["?1"] * 31 if preserve else ["?1"] + [None] * 30)
+                fetch.assert_not_called()
 
     def test_existing_user_initiated_callback_manual_hops_clear_fetch_user_and_stream_chatgpt(self):
         from types import SimpleNamespace
@@ -280,6 +425,51 @@ class AccountExportTwofaTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "workspace_id"):
             account_export.follow_oauth_callback(bad_session, "https://auth.openai.com/workspace", user_initiated=True)
 
+    def test_preserved_callback_stops_mid_redirect_before_session_fetch(self):
+        session = BrowserSession.__new__(BrowserSession)
+        session.browser_profile = {}
+        stop = StopRequested("fixture-stop")
+        session.get = Mock(side_effect=[
+            SimpleNamespace(status_code=307, headers={"Location": "https://chatgpt.com/api/auth/callback/openai"}),
+            stop,
+        ])
+        with patch.object(account_export, "fetch_session") as fetch:
+            with self.assertRaises(StopRequested) as caught:
+                account_export.complete_auth_session(
+                    session, "https://auth.openai.com/authorize/continue", referer="https://auth.openai.com/",
+                    preserve_fetch_user_on_redirects=True,
+                )
+        self.assertIs(caught.exception, stop)
+        self.assertEqual([call.kwargs["headers"].get("sec-fetch-user")
+                          for call in session.get.call_args_list], ["?1", "?1"])
+        fetch.assert_not_called()
+
+    def test_session_retry_does_not_restart_preserved_callback_chain(self):
+        session = BrowserSession.__new__(BrowserSession)
+        session.browser_profile = {}
+        callback = "https://chatgpt.com/api/auth/callback/openai?code=once"
+        session.get = Mock(side_effect=[
+            SimpleNamespace(status_code=308, headers={"Location": "/"}),
+            SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+            _Response(502),
+            _Response(200, {"accessToken": "retry-token"}),
+        ])
+        with patch.object(account_export.time, "sleep"), \
+                patch.object(account_export, "reset_retryable_circuit"):
+            _, token = account_export.complete_auth_session(
+                session, callback, referer="https://auth.openai.com/",
+                preserve_fetch_user_on_redirects=True, session_attempts=2,
+            )
+        self.assertEqual(token, "retry-token")
+        self.assertEqual([call.args[0] for call in session.get.call_args_list], [
+            callback, "https://chatgpt.com/", "https://chatgpt.com/api/auth/session",
+            "https://chatgpt.com/api/auth/session",
+        ])
+        self.assertEqual([call.kwargs["headers"].get("sec-fetch-user")
+                          for call in session.get.call_args_list], ["?1", "?1", None, None])
+        for call in session.get.call_args_list[2:]:
+            self.assertNotIn("content-type", {key.lower() for key in call.kwargs["headers"]})
+
     def test_fetch_session_missing_access_token_logs_sanitized_response_shape(self):
         session = Mock()
         session.get_nextauth_headers.return_value = {}
@@ -316,7 +506,7 @@ class AccountExportTwofaTests(unittest.TestCase):
              patch.object(account_export.time, "sleep") as sleep, \
              patch("core.openai.auth.openai_auth.send_email_otp") as resend:
             result = account_export._validate_twofa_otp_with_retry(session, "012345")
-        self.assertEqual(result, "https://chatgpt.com/callback")
+        self.assertEqual(result, {"continue_url": "https://chatgpt.com/callback"})
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [2, 4])
         self.assertEqual(len(session.calls), 3)
         self.assertEqual(session.calls[0], session.calls[1])
@@ -358,7 +548,7 @@ class AccountExportTwofaTests(unittest.TestCase):
     def test_otp_rate_limit_respects_retry_after_and_does_not_shorten_long_cooldown(self):
         session = _OtpSession([_Response(429, headers={"Retry-After": "10"}), _Response(200, {"continue_url": "ok"})])
         with patch("config.twofa.TWOFA_REAUTH_RETRY_DELAY", 1), patch.object(account_export.time, "sleep") as sleep:
-            self.assertEqual(account_export._validate_twofa_otp_with_retry(session, "012345"), "ok")
+            self.assertEqual(account_export._validate_twofa_otp_with_retry(session, "012345"), {"continue_url": "ok"})
         sleep.assert_called_once_with(10)
         for retry_after in ("900", "Wed, 21 Oct 2030 07:28:00 GMT", "9" * 100):
             session = _OtpSession([_Response(429, headers={"Retry-After": retry_after})])
@@ -390,7 +580,7 @@ class AccountExportTwofaTests(unittest.TestCase):
              patch("core.openai.auth.openai_auth.request_sentinel_token", return_value={"proof": "otp"}), \
              patch("core.openai.auth.openai_auth.build_sentinel_header", return_value=("otp-header", "otp-so")), \
              patch.object(account_export, "human_delay"), \
-             patch.object(account_export, "_exchange_new_token", return_value="token"), \
+             patch.object(account_export, "complete_auth_session", return_value=({"accessToken": "token"}, "token")), \
              patch.object(account_export, "_enroll_totp", return_value=("secret", "session")), \
              patch.object(account_export, "_activate_totp", side_effect=lambda *args: events.append("activate")) as activate, \
              patch("config.twofa.TWOFA_REAUTH_RETRY_DELAY", 0):
@@ -470,7 +660,7 @@ class AccountExportTwofaTests(unittest.TestCase):
              patch("core.openai.auth.openai_auth.request_sentinel_token", return_value={"proof": "otp"}), \
              patch("core.openai.auth.openai_auth.build_sentinel_header", return_value=("otp-header", "otp-so")), \
              patch.object(account_export, "human_delay"), \
-             patch.object(account_export, "_exchange_new_token", return_value="token"), \
+             patch.object(account_export, "complete_auth_session", return_value=({"accessToken": "token"}, "token")), \
              patch.object(account_export, "_enroll_totp", return_value=("secret", "session")), \
              patch.object(account_export, "_activate_totp"), \
              patch("config.email.USE_EMAIL_SERVICE", True), \
@@ -496,7 +686,7 @@ class AccountExportTwofaTests(unittest.TestCase):
              patch("core.openai.auth.openai_auth.verify_login_password", return_value={
                  "continue_url": "https://chatgpt.com/api/auth/callback/openai",
              }) as verify, \
-             patch.object(account_export, "_exchange_new_token", return_value="new-token"), \
+             patch.object(account_export, "complete_auth_session", return_value=({"accessToken": "new-token"}, "new-token")), \
              patch.object(account_export, "_enroll_totp", return_value=("secret", "session-id")), \
              patch.object(account_export, "_activate_totp"), \
              patch.object(account_export, "human_delay"):
@@ -529,11 +719,15 @@ class AccountExportTwofaTests(unittest.TestCase):
         session = Mock()
         session.get.return_value = _Response(403)
         with patch.object(account_export, "fetch_session") as fetch:
-            with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
-                account_export._exchange_new_token(session, "https://chatgpt.com/callback")
+            with self.assertRaisesRegex(account_export.AuthSessionError, "OAuth 回调失败") as caught:
+                account_export.complete_auth_session(
+                    session, "https://chatgpt.com/callback", referer="https://auth.openai.com/",
+                    personal_workspace=True,
+                )
+        self.assertEqual(caught.exception.__cause__.response.status_code, 403)
         fetch.assert_not_called()
 
-    def test_exchange_new_token_rebuilds_cross_site_headers_and_aborts_on_hop_403(self):
+    def test_complete_auth_session_rebuilds_cross_site_headers_and_aborts_on_hop_403(self):
         from types import SimpleNamespace
         from core.openai.transport.session import BrowserSession
 
@@ -549,11 +743,13 @@ class AccountExportTwofaTests(unittest.TestCase):
             SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
         ])
         with patch.object(account_export, "fetch_session", return_value={"accessToken": "fresh-2fa-at"}) as fetch:
-            token = account_export._exchange_new_token(
+            info, token = account_export.complete_auth_session(
                 ok_session, "https://auth.openai.com/authorize/continue?state=reauth",
+                referer="https://auth.openai.com/email-verification", personal_workspace=True,
             )
         self.assertEqual(token, "fresh-2fa-at")
-        fetch.assert_called_once_with(ok_session)
+        self.assertEqual(info["accessToken"], token)
+        fetch.assert_called_once_with(ok_session, include_high_entropy=False)
         calls = ok_session.get.call_args_list
         self.assertEqual([c.kwargs["allow_redirects"] for c in calls], [False, False, False])
         self.assertEqual([c.kwargs["headers"].get("sec-fetch-user") for c in calls], ["?1", None, None])
@@ -568,11 +764,13 @@ class AccountExportTwofaTests(unittest.TestCase):
             _Response(403),
         ])
         with patch.object(account_export, "fetch_session") as fetch:
-            with self.assertRaisesRegex(RuntimeError, "HTTP 403"):
-                account_export._exchange_new_token(
+            with self.assertRaisesRegex(account_export.AuthSessionError, "OAuth 回调失败") as caught:
+                account_export.complete_auth_session(
                     fail_session, "https://auth.openai.com/authorize/continue?state=reauth",
+                    referer="https://auth.openai.com/email-verification", personal_workspace=True,
                 )
         fetch.assert_not_called()
+        self.assertEqual(caught.exception.__cause__.response.status_code, 403)
 
     def test_authorize_403_reuses_cf_cookie_and_retries(self):
         session = _CircuitSession()
@@ -740,7 +938,7 @@ class AccountExportTwofaTests(unittest.TestCase):
                  {"token": "continue"}, {"token": "password"}, {"token": "otp"},
              ]) as sentinel, \
              patch("core.openai.auth.openai_auth.build_sentinel_header", return_value=("sentinel-header", None)), \
-             patch.object(account_export, "_exchange_new_token", return_value="fresh-token"), \
+             patch.object(account_export, "complete_auth_session", return_value=({"accessToken": "fresh-token"}, "fresh-token")), \
              patch.object(account_export, "_enroll_totp", return_value=("totp-secret", "session-id")), \
              patch.object(account_export, "_activate_totp"), \
              patch.object(account_export, "_verify_mfa_after_activation"):
@@ -822,5 +1020,164 @@ class AccountExportTwofaTests(unittest.TestCase):
         )
         self.assertEqual(session.rotation_history, [("document-1", "document-1-next")])
         self.assertEqual(session.reset_count, 1)
+    @staticmethod
+    def _workspace_session():
+        session = BrowserSession.__new__(BrowserSession)
+        session.browser_profile = {}
+        session.device_id = "fixture-device"
+        session.oai_session_id = "fixture-session"
+        session.document_navigation_id = "fixture-document"
+        session.datadog_origin = "rum"
+        session.datadog_trace_id = "1"
+        session.datadog_parent_id = "2"
+        session.auth_page = "initial-auth-page"
+        return session
+
+    @staticmethod
+    def _sentinel_proof(session, flow, **_kwargs):
+        return {
+            "token": "fixture-challenge", "_sentinel_flow": flow,
+            "_sentinel_device_id": session.device_id,
+            "_sentinel_header": json.dumps({"p": "proof", "c": "fixture-challenge", "id": session.device_id, "flow": flow}),
+            "_sentinel_so_header": None,
+        }
+
+    def test_reauth_probe_password_and_complete_otp_response_select_personal_workspace(self):
+        for route in ("probe", "password", "otp"):
+            with self.subTest(route=route):
+                session = self._workspace_session()
+                workspace = {"page": {"type": "workspace", "payload": {"workspaces": [
+                    {"id": "org-first", "kind": "organization"},
+                    {"id": "personal-second", "kind": "personal"},
+                ]}}}
+                if route != "otp":
+                    workspace["continue_url"] = "https://auth.openai.com/workspace?auth_page=current-workspace-page"
+                entry = workspace if route == "probe" else {
+                    "page": {"type": "login_password" if route == "password" else "email_otp_verification"},
+                    "continue_url": "https://auth.openai.com/log-in/password" if route == "password"
+                    else "https://auth.openai.com/email-verification",
+                }
+                next_url = "https://chatgpt.com/api/auth/callback/openai?code=fixture"
+                replies = [_Response(200, entry)]
+                if route != "probe":
+                    replies.append(_Response(200, workspace))
+                replies.append(_Response(200, {"continue_url": next_url}))
+                session.post = Mock(side_effect=replies)
+                session.get = Mock(side_effect=[
+                    SimpleNamespace(status_code=302, headers={"Location": "/"}),
+                    SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"),
+                    _Response(200, {"accessToken": "fresh-reauth-at"}),
+                ])
+                events = []
+                with patch.object(account_export, "_trigger_reauth_with_retry", return_value="auth-url"), \
+                        patch.object(account_export, "_follow_reauth_with_retry"), \
+                        patch.object(openai_auth, "request_sentinel_token", side_effect=self._sentinel_proof), \
+                        patch.object(account_export, "_enroll_totp", side_effect=lambda *_args: (
+                            events.append("enroll") or ("fixture-secret", "fixture-enrollment")
+                        )), \
+                        patch.object(account_export, "_activate_totp"), \
+                        patch.object(account_export, "_verify_mfa_after_activation"), \
+                        patch.object(account_export, "human_delay"):
+                    secret = account_export.setup_2fa(
+                        session, "user@example.test", password="saved-password", otp_code="012345",
+                        on_access_token=lambda token: events.append(("at", token)),
+                    )
+
+                self.assertEqual(secret, "fixture-secret")
+                self.assertEqual(events, [("at", "fresh-reauth-at"), "enroll"])
+                paths = [call.args[0].rsplit("/", 1)[-1] for call in session.post.call_args_list]
+                self.assertEqual(paths, ["continue"] + ([] if route == "probe" else ["verify" if route == "password" else "validate"]) + ["select"])
+                select = session.post.call_args
+                self.assertEqual(json.loads(select.kwargs["data"]), {"workspace_id": "personal-second"})
+                headers = select.kwargs["headers"]
+                self.assertEqual(headers["openai-auth-page"], "initial-auth-page" if route == "otp" else "current-workspace-page")
+                self.assertEqual(headers["x-openai-document-navigation-id"], "fixture-document")
+                self.assertEqual(headers["priority"], "u=1, i")
+                self.assertEqual(json.loads(headers["openai-sentinel-token"])["flow"], "authorize_continue")
+                for call in session.post.call_args_list:
+                    self.assertFalse({
+                        "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-full-version",
+                        "sec-ch-ua-full-version-list", "sec-ch-ua-model", "sec-ch-ua-platform-version",
+                    }.intersection(call.kwargs["headers"]))
+                self.assertEqual([call.args[0] for call in session.get.call_args_list],
+                                 [next_url, "https://chatgpt.com/", "https://chatgpt.com/api/auth/session"])
+                for index, call in enumerate(session.get.call_args_list):
+                    headers = {key.lower(): value for key, value in call.kwargs["headers"].items()}
+                    self.assertEqual(headers.get("sec-fetch-user"), "?1" if index == 0 else None)
+                    self.assertEqual(headers["sec-fetch-site"], "cross-site" if index < 2 else "same-origin")
+                    self.assertEqual(headers["priority"], "u=0, i" if index < 2 else "u=1, i")
+                    self.assertFalse({
+                        "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-full-version",
+                        "sec-ch-ua-full-version-list", "sec-ch-ua-model", "sec-ch-ua-platform-version",
+                    }.intersection(headers))
+                    self.assertNotIn("content-type", headers)
+                    if index < 2:
+                        self.assertFalse(call.kwargs["allow_redirects"])
+                        self.assertTrue(call.kwargs["stream"])
+
+    def test_reauth_rejects_profile_totp_unknown_repeat_and_missing_callback(self):
+        cases = [
+            ({"page": {"type": "about_you"}}, None),
+            ({"page": {"type": "mfa_challenge"}}, None),
+            ({"page": {"type": "unknown-page"}}, None),
+            ({"page": {"type": "external_url"}}, None),
+            ({"page": {"type": "login_password"}}, {"page": {"type": "login_password"}}),
+        ]
+        for state, after_password in cases:
+            with self.subTest(state=state), \
+                    patch.object(account_export, "_trigger_reauth_with_retry", return_value="auth-url"), \
+                    patch.object(account_export, "_follow_reauth_with_retry"), \
+                    patch.object(openai_auth, "probe_registration_state", return_value=state), \
+                    patch.object(openai_auth, "verify_login_password", return_value=after_password), \
+                    patch.object(account_export, "complete_auth_session") as complete, \
+                    patch.object(account_export, "_enroll_totp") as enroll, \
+                    patch.object(account_export, "human_delay"):
+                with self.assertRaises(LoginFlowError):
+                    account_export.setup_2fa(Mock(), "user@example.test", password="saved-password")
+            complete.assert_not_called()
+            enroll.assert_not_called()
+
+    def test_reauth_session_failure_is_single_read_and_never_starts_binding(self):
+        for response in (_Response(200, {}), _Response(502)):
+            session = self._workspace_session()
+            session.get = Mock(side_effect=[
+                SimpleNamespace(status_code=200, headers={}, url="https://chatgpt.com/"), response,
+            ])
+            with self.subTest(status=response.status_code), \
+                    patch.object(account_export, "_trigger_reauth_with_retry", return_value="auth-url"), \
+                    patch.object(account_export, "_follow_reauth_with_retry"), \
+                    patch.object(openai_auth, "probe_registration_state", return_value={
+                        "continue_url": "https://chatgpt.com/api/auth/callback/openai",
+                    }), \
+                    patch.object(account_export, "_enroll_totp") as enroll, \
+                    patch.object(account_export, "human_delay"), \
+                    patch.object(account_export.time, "sleep") as sleep:
+                with self.assertRaises(account_export.AuthSessionError):
+                    account_export.setup_2fa(session, "user@example.test")
+            self.assertEqual([call.args[0] for call in session.get.call_args_list], [
+                "https://chatgpt.com/api/auth/callback/openai", "https://chatgpt.com/api/auth/session",
+            ])
+            enroll.assert_not_called()
+            sleep.assert_not_called()
+
+    def test_reauth_propagates_stop_before_callback_and_during_session_or_diagnostics(self):
+        stop = StopRequested("fixture-stop")
+        with patch.object(account_export, "follow_oauth_callback", side_effect=stop), \
+                patch.object(account_export, "fetch_session") as fetch:
+            with self.assertRaises(StopRequested) as caught:
+                account_export.complete_auth_session(Mock(), "https://chatgpt.com/callback", referer="https://auth.openai.com/")
+        self.assertIs(caught.exception, stop)
+        fetch.assert_not_called()
+        with patch.object(account_export, "follow_oauth_callback"), \
+                patch.object(account_export, "fetch_session", side_effect=stop) as fetch:
+            with self.assertRaises(StopRequested) as caught:
+                account_export.complete_auth_session(Mock(), "https://chatgpt.com/callback", referer="https://auth.openai.com/")
+        self.assertIs(caught.exception, stop)
+        fetch.assert_called_once()
+        with patch.object(openai_auth, "get_mfa_enabled", side_effect=stop):
+            with self.assertRaises(StopRequested) as caught:
+                account_export._verify_mfa_after_activation(Mock(), "fixture-at")
+        self.assertIs(caught.exception, stop)
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,10 @@ from core.openai.transport.session import BrowserSession, HeaderProfile, attach_
 
 
 class SessionNavigationHeaderTests(unittest.TestCase):
+    NAVIGATION_ACCEPT = (
+        "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,"
+        "*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+    )
     HIGH_ENTROPY_FIELDS = {
         "sec-ch-ua-full-version": "chrome_full_version",
         "sec-ch-ua-full-version-list": "sec_ch_ua_full_version_list",
@@ -291,7 +295,7 @@ class SessionNavigationHeaderTests(unittest.TestCase):
                         {name: session.browser_profile[key] for name, key in self.HIGH_ENTROPY_FIELDS.items()},
                     )
                 if capture in (18, 19):
-                    self.assertTrue(headers["accept"].startswith("text/html,application/xhtml+xml"))
+                    self.assertEqual(headers["accept"], self.NAVIGATION_ACCEPT)
                     self.assertEqual(headers["referer"], "https://chatgpt.com/")
                     self.assertEqual(headers["sec-fetch-site"], "cross-site")
                     self.assertEqual(headers["sec-fetch-mode"], "navigate")
@@ -558,6 +562,133 @@ class SessionNavigationHeaderTests(unittest.TestCase):
         ):
             self.assertTrue(self.RUM_FIELDS.isdisjoint(headers))
 
+    def test_auth_trace_opt_out_skips_generation_and_preserves_correlation_ids(self):
+        session = self._session_stub()
+        profile_before = dict(session.browser_profile)
+        with patch("core.openai.transport.session.random.getrandbits", side_effect=AssertionError("trace randomness used")) as random_bits, patch.object(
+            session, "get_trace_context_headers", side_effect=AssertionError("trace context constructed")
+        ) as trace_context, patch.object(
+            session, "get_datadog_headers", side_effect=AssertionError("Datadog headers constructed")
+        ) as datadog, patch(
+            "core.openai.transport.session.uuid.uuid4", side_effect=["inv-no-trace-1", "inv-no-trace-2"]
+        ):
+            requests = [session.get_auth_headers(include_trace=False) for _ in range(2)]
+        random_bits.assert_not_called()
+        trace_context.assert_not_called()
+        datadog.assert_not_called()
+        for headers, invocation in zip(requests, ("inv-no-trace-1", "inv-no-trace-2")):
+            lowered = {name.lower(): value for name, value in headers.items()}
+            self.assertFalse(any(name.startswith("x-datadog-") for name in lowered))
+            self.assertNotIn("traceparent", lowered)
+            self.assertNotIn("tracestate", lowered)
+            self.assertEqual(lowered["x-access-flow-invocation-id"], invocation)
+            self.assertEqual(lowered["x-openai-document-navigation-id"], "document-for-header-tests")
+            self.assertEqual(lowered["content-type"], "application/json")
+        self.assertEqual(session.datadog_trace_id, "11")
+        self.assertEqual(session.datadog_parent_id, "12")
+        self.assertEqual(session.datadog_origin, "rum")
+        self.assertEqual(session.document_navigation_id, "document-for-header-tests")
+        self.assertEqual(session.browser_profile, profile_before)
+
+    def test_auth_trace_opt_out_does_not_disable_adjacent_default_auth_traces(self):
+        session = self._session_stub()
+        with patch("core.openai.transport.session.random.getrandbits", side_effect=[101, 102, 201, 202]), patch(
+            "core.openai.transport.session.uuid.uuid4", side_effect=["inv-before", "inv-disabled", "inv-after"]
+        ):
+            before = session.get_auth_headers()
+            disabled = session.get_auth_headers(include_trace=False)
+            self.assertEqual(session.datadog_trace_id, "101")
+            self.assertEqual(session.datadog_parent_id, "102")
+            after = session.get_auth_headers()
+        for headers, trace, parent, invocation in (
+            (before, 101, 102, "inv-before"), (after, 201, 202, "inv-after"),
+        ):
+            self.assertTrue(self.RUM_FIELDS.issubset(headers))
+            self.assertEqual(headers["x-datadog-trace-id"], str(trace))
+            self.assertEqual(headers["x-datadog-parent-id"], str(parent))
+            self.assertEqual(headers["traceparent"], f"00-{trace:032x}-{parent:016x}-01")
+            self.assertEqual(headers["tracestate"], "dd=s:1;o:rum")
+            self.assertEqual(headers["x-access-flow-invocation-id"], invocation)
+        self.assertEqual(disabled["x-access-flow-invocation-id"], "inv-disabled")
+        self.assertEqual(
+            {name: value for name, value in before.items() if name not in self.RUM_FIELDS},
+            {name: value for name, value in disabled.items() if name not in self.RUM_FIELDS},
+        )
+        for headers in (before, disabled, after):
+            self.assertEqual(headers["x-openai-document-navigation-id"], "document-for-header-tests")
+
+    def test_auth_trace_opt_out_preserves_auth_page_and_fetch_header_choices(self):
+        session = self._session_stub()
+        for stored, override, expected in (
+            ("", None, None), ("   ", None, None), (" stored-page ", None, "stored-page"),
+            ("stored-page", "", None), ("stored-page", " explicit-page ", "explicit-page"),
+        ):
+            with self.subTest(stored=stored, override=override):
+                session.auth_page = stored
+                headers = session.get_auth_headers(
+                    "https://auth.openai.com/", include_trace=False, accept="*/*",
+                    content_type=None, auth_page=override,
+                )
+                if expected is None:
+                    self.assertNotIn("openai-auth-page", headers)
+                else:
+                    self.assertEqual(headers["openai-auth-page"], expected)
+                self.assertEqual(session.auth_page, stored)
+                self.assertEqual(headers["accept"], "*/*")
+                self.assertEqual(headers["origin"], "https://auth.openai.com")
+                self.assertEqual(headers["referer"], "https://auth.openai.com/")
+                self.assertEqual(headers["priority"], "u=1, i")
+                self.assertEqual(headers["sec-fetch-site"], "same-origin")
+                self.assertEqual(headers["sec-fetch-mode"], "cors")
+                self.assertEqual(headers["sec-fetch-dest"], "empty")
+                self.assertNotIn("content-type", headers)
+                self.assertEqual(headers["x-openai-document-navigation-id"], "document-for-header-tests")
+                self.assertTrue(headers["x-access-flow-invocation-id"])
+
+    def test_auth_trace_and_high_entropy_switches_are_independent(self):
+        from core.openai.auth.openai_auth import _build_auth_headers, _build_login_auth_headers
+
+        session = self._session_stub()
+        expected_high_entropy = {
+            name: session.browser_profile[key] for name, key in self.HIGH_ENTROPY_FIELDS.items()
+        }
+        builders = (
+            session.get_auth_headers,
+            lambda **kwargs: _build_auth_headers(session, **kwargs),
+            lambda **kwargs: _build_login_auth_headers(session, **kwargs),
+        )
+        for index, build in enumerate(builders):
+            for include_trace in (False, True):
+                for include_high_entropy in (False, True):
+                    with self.subTest(builder=index, trace=include_trace, high_entropy=include_high_entropy):
+                        headers = build(include_trace=include_trace, include_high_entropy=include_high_entropy)
+                        lowered = {name.lower(): value for name, value in headers.items()}
+                        if include_high_entropy:
+                            self.assertEqual({name: lowered[name] for name in expected_high_entropy}, expected_high_entropy)
+                        else:
+                            self.assertTrue(set(expected_high_entropy).isdisjoint(lowered))
+                        self.assertEqual("traceparent" in lowered, include_trace)
+                        self.assertEqual("tracestate" in lowered, include_trace)
+                        self.assertEqual(any(name.startswith("x-datadog-") for name in lowered), include_trace)
+                        self.assertEqual(lowered["x-openai-document-navigation-id"], "document-for-header-tests")
+                        self.assertTrue(lowered["x-access-flow-invocation-id"])
+
+        for key in self.HIGH_ENTROPY_FIELDS.values():
+            session.browser_profile.pop(key)
+        session.get_auth_headers(include_trace=False)
+        with self.assertRaisesRegex(ValueError, "缺少高熵 Client Hints"):
+            session.get_auth_headers(include_trace=False, include_high_entropy=True)
+
+    def test_auth_header_adapters_keep_minimal_defaults_and_require_trace_opt_out_support(self):
+        from core.openai.auth.openai_auth import _build_auth_headers, _build_login_auth_headers
+
+        session = SimpleNamespace(get_auth_headers=lambda referer: {"referer": referer})
+        for build in (_build_auth_headers, _build_login_auth_headers):
+            with self.subTest(builder=build.__name__):
+                self.assertEqual(build(session), {"referer": "https://auth.openai.com/"})
+                with self.assertRaisesRegex(TypeError, "include_trace"):
+                    build(session, include_trace=False)
+
     def test_auth_session_dump_headers_and_auth_page_context_contract(self):
         with self._new_session() as session:
             self.assertEqual(session.auth_page, "")
@@ -644,18 +775,21 @@ class SessionNavigationHeaderTests(unittest.TestCase):
             self.assertEqual(headers["sec-fetch-user"], "?1")
             self.assertEqual(headers["sec-fetch-dest"], "document")
             self.assertEqual(headers["sec-fetch-mode"], "navigate")
+            self.assertEqual(headers["accept"], self.NAVIGATION_ACCEPT)
 
     def test_xhr_header_sets_omit_navigation_only_fields(self):
         # 同一会话的 XHR 头集合不得携带导航专属字段。
         session = BrowserSession(proxy="", detect_exit_geo=False)
         try:
             xhr_headers = [
-                session.get_nextauth_headers(),
-                session.get_sentinel_headers(),
+                (session.get_auth_headers(), "application/json"),
+                (session.get_nextauth_headers(), "*/*"),
+                (session.get_sentinel_headers(), "*/*"),
             ]
         finally:
             session.close()
-        for headers in xhr_headers:
+        for headers, expected_accept in xhr_headers:
+            self.assertEqual(headers["accept"], expected_accept)
             self.assertNotIn("upgrade-insecure-requests", headers)
             self.assertNotIn("sec-fetch-user", headers)
 

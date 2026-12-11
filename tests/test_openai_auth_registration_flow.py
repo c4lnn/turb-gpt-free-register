@@ -57,7 +57,7 @@ class _ProtocolSession(BrowserSession):
 
     def get_auth_headers(
         self, referer="", *, include_high_entropy=False, accept="application/json",
-        header_profile=HeaderProfile.STANDARD,
+        header_profile=HeaderProfile.STANDARD, include_trace=True,
     ):
         headers = {
             "accept": accept,
@@ -531,18 +531,18 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
     def test_get_auth_step_workspace_and_conflict_rules(self):
         self.assertEqual(
             openai_auth.get_auth_step({"continue_url": "https://auth.openai.com/workspace"}),
-            "callback",
+            "workspace",
         )
         self.assertEqual(
             openai_auth.get_auth_step({"continue_url": "/workspace?workspace_id=ws_1"}),
-            "callback",
+            "workspace",
         )
         self.assertEqual(
             openai_auth.get_auth_step({
                 "page": {"type": "external_url"},
                 "continue_url": "https://auth.openai.com/workspace",
             }),
-            "callback",
+            "unknown",
         )
         self.assertEqual(
             openai_auth.get_auth_step({
@@ -558,6 +558,75 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
             }),
             "unknown",
         )
+
+    def test_workspace_requires_explicit_and_consistent_evidence(self):
+        for url in ("", "/workspace", "https://auth.openai.com/workspace/?auth_page=ap"):
+            with self.subTest(url=url):
+                self.assertEqual(openai_auth.get_auth_step({
+                    "page": {"type": "workspace"}, "continue_url": url,
+                }), "workspace")
+        for url in (
+            "javascript:alert(1)", "http://auth.openai.com/workspace",
+            "https://evil.example/workspace", "https://chatgpt.com/workspace",
+            "https://auth.openai.com/workspace-extra", "/workspace/nested",
+            "/authorize/continue", "/email-verification", "/about-you",
+            "/log-in/password", "/unknown", "https://user@auth.openai.com/workspace",
+            "https://auth.openai.com:444/workspace",
+        ):
+            with self.subTest(url=url):
+                self.assertEqual(openai_auth.get_auth_step({
+                    "page": {"type": "workspace"}, "continue_url": url,
+                }), "unknown")
+        for url in ("/workspace-extra", "/workspace/nested", "/not-workspace"):
+            with self.subTest(url=url):
+                self.assertEqual(openai_auth.get_auth_step({"continue_url": url}), "unknown")
+
+    def test_strict_probe_preserves_complete_workspace_response_and_rejects_conflicts(self):
+        for url in ("", "/workspace?auth_page=workspace-ap"):
+            session = _ProtocolSession()
+            response = {
+                "page": {"type": "workspace", "payload": {"workspaces": [
+                    {"kind": "organization", "id": "org"},
+                    {"kind": "personal", "id": "personal"},
+                ]}},
+                "continue_url": url, "flow_context": {"current": True},
+            }
+            with self.subTest(url=url), patch.object(
+                openai_auth, "request_sentinel_token",
+                return_value=self._solved_response(session, "authorize_continue"),
+            ), patch.object(session, "post", return_value=_Response(payload=response)):
+                state = openai_auth.probe_registration_state(session, "user@example.test", strict=True)
+            self.assertEqual(state["step"], "workspace")
+            self.assertEqual(state["kind"], "existing")
+            self.assertEqual(state["page"], response["page"])
+            self.assertEqual(state["flow_context"], response["flow_context"])
+            self.assertEqual(state["continue_url"], url)
+            if url:
+                self.assertEqual(session.auth_page, "workspace-ap")
+        for response in (
+            {"page": {"type": "workspace"}, "continue_url": "/log-in/password"},
+            {"page": {"type": "workspace"}, "continue_url": "/authorize/continue"},
+            {"page": {"type": "workspace"}, "continue_url": "https://evil.example/workspace"},
+            {"page": {"type": "login_password"}, "continue_url": "/workspace"},
+            {"page": {"type": "unknown"}},
+        ):
+            session = _ProtocolSession()
+            with self.subTest(response=response), patch.object(
+                openai_auth, "request_sentinel_token",
+                return_value=self._solved_response(session, "authorize_continue"),
+            ), patch.object(session, "post", return_value=_Response(payload=response)):
+                with self.assertRaisesRegex(RuntimeError, "未知登录落点"):
+                    openai_auth.probe_registration_state(session, "user@example.test", strict=True)
+        session = _ProtocolSession()
+        response = {"continue_url": "/workspace", "page": {"payload": {
+            "workspaces": [{"kind": "personal", "id": "personal"}],
+        }}}
+        with patch.object(openai_auth, "request_sentinel_token", return_value=self._solved_response(
+            session, "authorize_continue",
+        )), patch.object(session, "post", return_value=_Response(payload=response)):
+            state = openai_auth.probe_registration_state(session, "user@example.test", strict=True)
+        self.assertEqual(state["step"], "workspace")
+        self.assertEqual(state["page"], response["page"])
 
     def test_registration_state_new_password(self):
         session = self._state_session("https://auth.openai.com/create-account/password")
@@ -1652,6 +1721,197 @@ def _encode_jwt_part(payload: dict) -> str:
 
 
 class WorkspaceHelperTests(unittest.TestCase):
+    def test_select_personal_workspace_candidates(self):
+        valid = {"kind": "personal", "id": "personal-id"}
+        for candidates in (
+            [valid], [{"kind": "organization", "id": "org"}, valid],
+            [valid, {"kind": "personal", "id": " personal-id "}],
+            [None, {"kind": "personal", "id": ""}, {"kind": "personal", "id": 123}, valid],
+        ):
+            with self.subTest(candidates=candidates):
+                self.assertEqual(openai_auth.select_personal_workspace_id(candidates), "personal-id")
+        for candidates in (
+            None, {}, "personal-id", [], [None], [{"id": "untyped"}],
+            [{"kind": "organization", "id": "org"}],
+            [{"kind": "personal", "id": wid} for wid in (None, "", " ", 1, False, {}, [])],
+            [valid, {"kind": "personal", "id": "another-personal"}],
+        ):
+            with self.subTest(candidates=candidates), self.assertRaises(ValueError):
+                openai_auth.select_personal_workspace_id(candidates)
+
+    def test_extract_personal_cookie_candidates_across_segments_and_containers(self):
+        personal = {"kind": "personal", "id": "personal-id"}
+        for segment_index in (0, 1):
+            parts = [_encode_jwt_part({"workspace_id": "untyped"})] * 2
+            parts[segment_index] = _encode_jwt_part({"workspaces": [
+                {"kind": "organization", "id": "org"}, personal,
+            ]})
+            session = SimpleNamespace(cookies={"oai-client-auth-session": ".".join(parts) + ".sig"})
+            with self.subTest(segment_index=segment_index):
+                self.assertEqual(openai_auth.extract_personal_workspace_id(session), "personal-id")
+        jar = RequestsCookieJar()
+        for domain in ("auth.openai.com", ".auth.openai.com"):
+            jar.set_cookie(create_cookie("oai-client-auth-session", _encode_jwt_part({
+                "workspaces": [personal],
+            }), domain=domain))
+        session = SimpleNamespace(session=SimpleNamespace(cookies=SimpleNamespace(jar=jar)), cookies={})
+        self.assertEqual(openai_auth.extract_personal_workspace_id(session), "personal-id")
+        session.cookies["oai-client-auth-session"] = _encode_jwt_part({
+            "workspaces": [{"kind": "personal", "id": "another-personal"}],
+        })
+        with self.assertRaises(ValueError):
+            openai_auth.extract_personal_workspace_id(session)
+        for payload in (
+            {}, {"workspace_id": "untyped"}, {"workspaces": [{"id": "untyped"}]},
+            {"workspaces": [{"kind": "organization", "id": "org"}]},
+            {"workspaces": [{"kind": "personal", "id": " "}]},
+        ):
+            session = SimpleNamespace(cookies={"oai-client-auth-session": _encode_jwt_part(payload)})
+            with self.subTest(payload=payload), self.assertRaises(ValueError):
+                openai_auth.extract_personal_workspace_id(session)
+        for cookies in ({}, {"oai-client-auth-session": "not-json.invalid.sig"}):
+            with self.subTest(cookies=cookies), self.assertRaises(ValueError):
+                openai_auth.extract_personal_workspace_id(SimpleNamespace(cookies=cookies))
+
+    def test_personal_workspace_uses_fresh_flow_credentials_and_business_headers_only(self):
+        class SDK:
+            def __init__(self, **kwargs):
+                self.flow = kwargs["flow"]
+                self.device_id = kwargs["device_id"]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def requirements(self):
+                return "requirements-proof"
+
+            def solve(self, challenge):
+                return json.dumps({"flow": self.flow, "id": self.device_id,
+                                   "c": challenge["token"], "p": "proof"}), "invalid-unused-so"
+
+        class Session(_ProtocolSession):
+            get_auth_headers = BrowserSession.get_auth_headers
+
+            def __init__(self):
+                super().__init__()
+                self.datadog_origin = "rum"
+
+        for complete_profile in (False, True):
+            session = Session()
+            high_entropy_keys = set(session._high_entropy_headers())
+            if not complete_profile:
+                session.browser_profile = {
+                    key: value for key, value in session.browser_profile.items()
+                    if key in ("user_agent", "navigator_language", "send_client_hints")
+                }
+            original_profile = dict(session.browser_profile)
+            session.auth_page = "workspace-current-ap"
+            session.get_sentinel_headers = Mock(wraps=session.get_sentinel_headers)
+
+            def post(url, *, headers, data=None, allow_redirects=False):
+                session.posts.append((url, headers, data, allow_redirects))
+                if url.endswith("/sentinel/req"):
+                    return _Response(payload={"token": f"fresh-{len(session.posts)}", "so": {"required": True}})
+                return _Response(payload={"continue_url": "/authorize/continue"})
+
+            session.post = post
+            with self.subTest(complete_profile=complete_profile), patch.object(openai_auth, "SentinelSDK", SDK):
+                for _ in range(2):
+                    self.assertEqual(openai_auth.select_workspace_continue_url(
+                        session, "personal-id", require_personal=True,
+                        referer="https://auth.openai.com/workspace",
+                    ), "https://auth.openai.com/authorize/continue")
+            challenges = [entry for entry in session.posts if entry[0].endswith("/sentinel/req")]
+            selections = [entry for entry in session.posts if entry[0].endswith("/workspace/select")]
+            self.assertEqual(session.get_sentinel_headers.call_args_list, [
+                unittest.mock.call(header_profile=HeaderProfile.STANDARD),
+                unittest.mock.call(header_profile=HeaderProfile.STANDARD),
+            ])
+            for _, headers, body, redirects in challenges:
+                self.assertNotIn("sec-ch-ua-full-version", headers)
+                self.assertEqual(json.loads(body)["flow"], "authorize_continue")
+                self.assertFalse(redirects)
+            for index, (_, headers, body, redirects) in enumerate(selections):
+                self.assertEqual(json.loads(body), {"workspace_id": "personal-id"})
+                self.assertEqual(headers["openai-auth-page"], "workspace-current-ap")
+                self.assertEqual(headers["x-openai-document-navigation-id"], "document-1")
+                self.assertEqual(headers["referer"], "https://auth.openai.com/workspace")
+                self.assertTrue(high_entropy_keys.isdisjoint({key.lower() for key in headers}))
+                for name in ("sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform"):
+                    self.assertEqual(headers[name], session._get_browser_profile_headers()[name])
+                self.assertEqual(headers["origin"], "https://auth.openai.com")
+                self.assertEqual(headers["priority"], "u=1, i")
+                token = json.loads(headers["openai-sentinel-token"])
+                self.assertEqual(token["flow"], "authorize_continue")
+                self.assertEqual(token["c"], f"fresh-{index * 2 + 1}")
+                self.assertNotIn("openai-sentinel-so-token", headers)
+                self.assertFalse(redirects)
+            self.assertNotEqual(selections[0][1]["x-access-flow-invocation-id"],
+                                selections[1][1]["x-access-flow-invocation-id"])
+            self.assertEqual(session.browser_profile, original_profile)
+            if complete_profile:
+                self.assertTrue(high_entropy_keys.issubset(session.get_auth_headers(include_high_entropy=True)))
+            else:
+                with self.assertRaises(ValueError):
+                    session.get_auth_headers(include_high_entropy=True)
+
+    def test_personal_workspace_rejects_foreign_credentials_before_select(self):
+        for defect in ("flow", "device", "challenge", "proof"):
+            session = _ProtocolSession()
+            proof = OpenAIRegistrationFlowTests()._solved_response(session, "authorize_continue")
+            header = json.loads(proof["_sentinel_header"])
+            field = {"flow": "flow", "device": "id", "challenge": "c", "proof": "p"}[defect]
+            header[field] = "" if defect == "proof" else "foreign"
+            proof["_sentinel_header"] = json.dumps(header)
+            with self.subTest(defect=defect), patch.object(
+                openai_auth, "request_sentinel_token", return_value=proof,
+            ), self.assertRaises(openai_auth.SentinelRequestError):
+                openai_auth.select_workspace_continue_url(session, "personal-id", require_personal=True)
+            self.assertEqual(session.posts, [])
+
+    def test_personal_workspace_validates_next_hop_and_missing_values(self):
+        valid = (
+            "/authorize/continue?code=next", "/api/accounts/authorize/continue",
+            "https://chatgpt.com/api/auth/callback/openai?code=next&state=current",
+            "https://chatgpt.com/",
+        )
+        invalid = (
+            "javascript:alert(1)", "https://evil.example/callback", "//evil.example/callback",
+            "http://chatgpt.com/api/auth/callback/openai", "/workspace", "/workspace?retry=1",
+            "/log-in/password", "/email-verification", "/about-you", "/authorize/continue-extra",
+            "https://chatgpt.com/workspace", "https://chatgpt.com/about-you",
+            "https://user@chatgpt.com/", "https://chatgpt.com:444/", "/unknown",
+        )
+        for use_location in (False, True):
+            for next_url in (*valid, *invalid, ""):
+                session = _ProtocolSession()
+                session.auth_page = "unchanged"
+                response = SimpleNamespace(
+                    status_code=302 if use_location else 200,
+                    headers={"Location": next_url} if use_location else {},
+                    json=lambda: {} if use_location else {"continue_url": next_url},
+                )
+                proof = OpenAIRegistrationFlowTests()._solved_response(session, "authorize_continue")
+                with self.subTest(location=use_location, next_url=next_url), patch.object(
+                    openai_auth, "request_sentinel_token", return_value=proof,
+                ), patch.object(session, "post", return_value=response):
+                    if next_url in valid:
+                        expected = next_url if next_url.startswith("https:") else "https://auth.openai.com" + next_url
+                        self.assertEqual(openai_auth.select_workspace_continue_url(
+                            session, "personal-id", require_personal=True,
+                        ), expected)
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            openai_auth.select_workspace_continue_url(session, "personal-id", require_personal=True)
+                        self.assertEqual(session.auth_page, "unchanged")
+        session = _ProtocolSession()
+        with self.assertRaises(ValueError):
+            openai_auth.select_workspace_continue_url(session, " ", require_personal=True)
+        self.assertEqual(session.posts, [])
+
     def test_extract_workspace_id_priority_cookie_then_query_then_html(self):
         jar = RequestsCookieJar()
         jar.set_cookie(create_cookie(
@@ -1716,38 +1976,39 @@ class WorkspaceHelperTests(unittest.TestCase):
 
     def test_select_workspace_continue_url_headers_and_resolution(self):
         class Session(_ProtocolSession):
+            get_auth_headers = BrowserSession.get_auth_headers
+
             def __init__(self, responses):
                 super().__init__()
+                self.datadog_origin = "rum"
                 self._responses = iter(responses)
 
             def post(self, url, *, headers, data=None, allow_redirects=True):
                 self.posts.append((url, headers, data, allow_redirects))
                 return next(self._responses)
 
-        # 1) Location 优先并相对 auth.openai.com 补全；验证高熵开关透传与请求头字段。
-        for include_he in (False, True):
-            with self.subTest(include_high_entropy=include_he):
-                session = Session([
-                    SimpleNamespace(
-                        status_code=302,
-                        headers={"Location": "/authorize/continue?code=next"},
-                        json=lambda: {"continue_url": "https://chatgpt.com/ignored"},
-                    ),
-                ])
-                next_url = openai_auth.select_workspace_continue_url(
-                    session, "ws-123", referer="https://auth.openai.com/workspace",
-                    include_high_entropy=include_he,
-                )
-                self.assertEqual(next_url, "https://auth.openai.com/authorize/continue?code=next")
-                url, headers, body, allow_redirects = session.posts[0]
-                self.assertEqual(url, "https://auth.openai.com/api/accounts/workspace/select")
-                self.assertEqual(json.loads(body), {"workspace_id": "ws-123"})
-                self.assertFalse(allow_redirects)
-                self.assertEqual(headers["referer"], "https://auth.openai.com/workspace")
-                self.assertEqual(headers["origin"], "https://auth.openai.com")
-                self.assertEqual(headers["content-type"], "application/json")
-                self.assertEqual(headers["sec-fetch-site"], "same-origin")
-                self.assertEqual("sec-ch-ua-full-version" in headers, include_he)
+        # Location 优先并相对 auth.openai.com 补全；选区固定低熵。
+        session = Session([
+            SimpleNamespace(
+                status_code=302,
+                headers={"Location": "/authorize/continue?code=next"},
+                json=lambda: {"continue_url": "https://chatgpt.com/ignored"},
+            ),
+        ])
+        next_url = openai_auth.select_workspace_continue_url(
+            session, "ws-123", referer="https://auth.openai.com/workspace",
+        )
+        self.assertEqual(next_url, "https://auth.openai.com/authorize/continue?code=next")
+        url, headers, body, allow_redirects = session.posts[0]
+        self.assertEqual(url, "https://auth.openai.com/api/accounts/workspace/select")
+        self.assertEqual(json.loads(body), {"workspace_id": "ws-123"})
+        self.assertFalse(allow_redirects)
+        self.assertEqual(headers["referer"], "https://auth.openai.com/workspace")
+        self.assertEqual(headers["origin"], "https://auth.openai.com")
+        self.assertEqual(headers["content-type"], "application/json")
+        self.assertEqual(headers["sec-fetch-site"], "same-origin")
+        self.assertEqual(headers["priority"], "u=1, i")
+        self.assertTrue(session._high_entropy_headers().keys().isdisjoint(headers))
 
         # 2) 无 Location 时依次读取 JSON redirect/continue/url/next/location 并补全相对路径。
         session = Session([
@@ -1956,12 +2217,73 @@ class ClientAuthSessionDumpAndAuthPageTests(unittest.TestCase):
         self.assertEqual(low["openai-sentinel-token"], "sentinel-main")
         self.assertNotIn("openai-sentinel-so-token", low)
         self.assertNotIn("content-type", low)
+        self.assertNotIn("traceparent", low)
+        self.assertNotIn("tracestate", low)
+        self.assertFalse(any(name.startswith("x-datadog-") for name in low))
         self.assertEqual(low["openai-auth-page"], "ap1")
         self.assertIn("sec-ch-ua-full-version", low)
         self.assertIn("x-access-flow-invocation-id", low)
-        self.assertIn("x-openai-document-navigation-id", low)
+        self.assertEqual(low["x-openai-document-navigation-id"], "doc-init")
         self.assertEqual(session.auth_page, "ap2")
         self.assertEqual(result["page"]["type"], "email_otp_verification")
+
+    def test_passwordless_trace_exception_preserves_neighbor_requests_and_context(self):
+        high_entropy_keys = {
+            "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-full-version",
+            "sec-ch-ua-full-version-list", "sec-ch-ua-model", "sec-ch-ua-platform-version",
+        }
+        for initial_auth_page in ("", "ap-current"):
+            with self.subTest(auth_page=initial_auth_page):
+                session = self._real_stub_session()
+                session.auth_page = initial_auth_page
+                original_profile = dict(session.browser_profile)
+                sends = 0
+
+                def post(url, *, headers, data=None, allow_redirects=False):
+                    nonlocal sends
+                    session.posts.append((url, dict(headers), data, allow_redirects))
+                    if url.endswith("/passwordless/send-otp"):
+                        sends += 1
+                        return _Response(payload={
+                            "continue_url": "/email-verification?auth_page=ap-updated",
+                        } if sends == 1 else {})
+                    self.assertTrue(url.endswith("/password/verify"))
+                    return _Response(payload={"continue_url": "/email-verification"})
+
+                session.post = post
+                with patch.object(openai_auth, "request_sentinel_token", side_effect=lambda s, flow, **kw: self._sentinel(flow)), \
+                        patch.object(openai_auth, "build_sentinel_header", return_value=("sentinel-main", None)):
+                    openai_auth.verify_login_password(session, "fixture-password", include_high_entropy=True)
+                    trace_state = (session.datadog_trace_id, session.datadog_parent_id)
+                    for _ in range(2):
+                        openai_auth.send_passwordless_otp(session, include_high_entropy=True)
+                    self.assertEqual((session.datadog_trace_id, session.datadog_parent_id), trace_state)
+                    self.assertEqual(session.auth_page, "ap-updated")
+                    openai_auth.verify_login_password(session, "fixture-password", include_high_entropy=True)
+
+                self.assertEqual([url.rsplit("/api/accounts/", 1)[-1] for url, *_ in session.posts], [
+                    "password/verify", "passwordless/send-otp", "passwordless/send-otp", "password/verify",
+                ])
+                all_headers = [{name.lower(): value for name, value in headers.items()}
+                               for _, headers, _, _ in session.posts]
+                self.assertEqual(len({headers["x-access-flow-invocation-id"] for headers in all_headers}), 4)
+                for index, headers in enumerate(all_headers):
+                    self.assertEqual(headers["x-openai-document-navigation-id"], "doc-init")
+                    self.assertEqual(headers.get("openai-auth-page"),
+                                     (initial_auth_page or None) if index < 2 else "ap-updated")
+                    self.assertTrue(high_entropy_keys.issubset(headers))
+                    if index in (1, 2):
+                        self.assertNotIn("traceparent", headers)
+                        self.assertNotIn("tracestate", headers)
+                        self.assertFalse(any(name.startswith("x-datadog-") for name in headers))
+                        self.assertNotIn("content-type", headers)
+                        self.assertEqual(headers["openai-sentinel-token"], "sentinel-main")
+                    else:
+                        self.assertIn("traceparent", headers)
+                        self.assertIn("tracestate", headers)
+                        self.assertIn("x-datadog-trace-id", headers)
+                        self.assertIn("x-datadog-parent-id", headers)
+                self.assertEqual(session.browser_profile, original_profile)
 
     def test_auth_page_propagates_across_registration_hops_and_never_logs_plaintext(self):
         session = self._real_stub_session()
@@ -2104,7 +2426,7 @@ class ClientAuthSessionDumpAndAuthPageTests(unittest.TestCase):
             self.assertEqual(session.auth_page, "ap-send")
 
             openai_auth._login_otp_resend(session, include_high_entropy=True)
-            next_ws = openai_auth.select_workspace_continue_url(session, "ws-1", include_high_entropy=True)
+            next_ws = openai_auth.select_workspace_continue_url(session, "ws-1")
             self.assertIn("auth_page=ap-ws", next_ws)
             self.assertEqual(session.auth_page, "ap-ws")
 

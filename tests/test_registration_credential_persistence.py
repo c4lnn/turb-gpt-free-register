@@ -11,11 +11,13 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core.infra import db
 from core.mail import email_provider
 from core.openai.register import registration_service
+from core.openai.account import account_export, twofa_service
+from core.openai.auth import openai_auth
 from core.infra.sqlite_store import SQLiteRuntimeStore
 
 
@@ -243,6 +245,48 @@ class SaveRegistrationPasswordJsonTests(_JsonStoreTestCase):
         db.migrate_email_pool_statuses()
         self.assertEqual(db.get_outlook_by_email("restart@example.com")["status"], "failed")
         self.assertEqual(db.count_accounts(), 0)
+
+
+class IndependentTwofaTokenPersistenceTests(_JsonStoreTestCase):
+    def test_reauth_token_is_persisted_before_failed_enrollment(self):
+        email = "independent-twofa@example.test"
+        with patch.dict(os.environ, {"RUNTIME_STORAGE_BACKEND": "json"}):
+            account_id = db.insert_account(email=email, access_token="old-at",
+                                           extra={"registration_password": "saved-password"})
+            claim_id = db.claim_account_totp_setup(account_id)
+            session = Mock(proxy="", proxy_target="", device_id="standalone-device",
+                           blocked_until=0.0, blocked_reason="")
+
+            def fail_enrollment(_session, token):
+                self.assertEqual(token, "fresh-reauth-at")
+                self.assertEqual(db.get_account_by_email(email)["access_token"], token)
+                raise RuntimeError("enrollment rejected")
+
+            with patch.object(twofa_service, "BrowserSession", return_value=session), \
+                    patch.object(twofa_service, "_resolve_twofa_proxy", return_value=("", None, "direct")), \
+                    patch.object(twofa_service, "_LOG_DIR", Path(self.tempdir.name) / "logs"), \
+                    patch.object(twofa_service, "_RUNNING", set()), \
+                    patch.object(twofa_service, "_OUTSTANDING", 1), \
+                    patch("core.openai.auth.chatgpt_bootstrap.authenticated_bootstrap"), \
+                    patch.object(openai_auth, "get_mfa_enabled", side_effect=[RuntimeError("expired token"), False]), \
+                    patch.object(account_export, "_trigger_reauth_with_retry", return_value="auth-url"), \
+                    patch.object(account_export, "_follow_reauth_with_retry"), \
+                    patch.object(openai_auth, "probe_registration_state", return_value={
+                        "continue_url": "https://chatgpt.com/api/auth/callback/openai",
+                    }), \
+                    patch.object(account_export, "follow_oauth_callback"), \
+                    patch.object(account_export, "fetch_session", return_value={"accessToken": "fresh-reauth-at"}), \
+                    patch.object(account_export, "_enroll_totp", side_effect=fail_enrollment), \
+                    patch.object(account_export, "human_delay"):
+                result = twofa_service._run_twofa(
+                    account_id=account_id, email=email, access_token="old-at", proxy=None,
+                    trigger="manual", claim_id=claim_id,
+                )
+            self.assertEqual(result["status"], "failed")
+            stored = db.get_account_by_email(email)
+            self.assertEqual(stored["access_token"], "fresh-reauth-at")
+            self.assertEqual(stored["totp_setup_status"], "failed")
+            self.assertEqual(db.get_account_credentials(email)["registration_password"], "saved-password")
 
 
 class UpdateJobRegistrationTests(_JsonStoreTestCase):

@@ -9,9 +9,8 @@ WebUI 的任务队列，都属于入口/服务职责，不在这里；入口与�
 import logging
 import time
 from typing import Callable
-from urllib.parse import urlsplit
 
-from requests.exceptions import ConnectionError, HTTPError, RequestException, Timeout, TooManyRedirects
+from requests.exceptions import ConnectionError, HTTPError, RequestException, Timeout
 
 # 可按 WebUI 热改的配置，统一按模块属性读取
 from config import twofa as _twofa_cfg
@@ -25,8 +24,8 @@ from core.infra.job_context import StopRequested, check_stop_requested, current_
 from core.mail.email_provider import acquire_email, settle_email_on_failure, wait_for_otp
 from core.openai.register.registration_failure import classify_failure, is_cloudflare_challenge
 from core.openai.account.account_export import (
-    fetch_session,
-    follow_oauth_callback,
+    AuthSessionError,
+    complete_auth_session,
     save_account_data,
     setup_2fa,
     setup_2fa_inline,
@@ -35,7 +34,6 @@ from core.openai.auth.chatgpt_auth import build_login_referer, get_csrf_token, s
 from core.openai.auth.openai_auth import (
     AccountUnusableError,
     EmailOtpInvalidError,
-    PasswordRejectedError,
     PasswordRegistrationRejectedError,
     SentinelRequestError,
     build_sentinel_header,
@@ -55,33 +53,31 @@ from core.openai.auth.openai_auth import (
     request_login_otp,
     request_sentinel_token,
     select_workspace_continue_url,
-    send_email_otp,
-    send_passwordless_otp,
     validate_email_otp,
-    verify_login_password,
     verify_login_totp,
 )
 from core.openai.auth.sentinel_runner import SentinelSDKError
+from core.openai.auth.existing_login import LoginFlowError, continue_existing_login
 from core.openai.register.profile_utils import generate_random_birthday
-from core.openai.register.registration_preflight import registration_preflight
+from core.openai.register.registration_preflight import initialize_server_device, registration_preflight
 from core.openai.transport.session import (
-    BrowserSession, HeaderProfile, close_browser_session, reset_retryable_circuit,
+    BrowserSession, HeaderProfile, close_browser_session,
 )
 
 logger = logging.getLogger(__name__)
 
 _FINALIZE_SESSION_MAX_ATTEMPTS = 5
-_FINALIZE_SESSION_BACKOFF_BASE = 2.0
 
 
 def _finalize_registration_session(
     session: BrowserSession,
     continue_url: str,
     email: str,
-    callback_referer: str = "https://auth.openai.com/about-you",
     *,
     callback_user_initiated: bool = True,
+    preserve_fetch_user_on_redirects: bool = False,
     include_high_entropy: bool = False,
+    personal_workspace: bool = False,
 ) -> tuple[dict, str]:
     """
     完成 OAuth 回调并拉取 accessToken。
@@ -89,54 +85,17 @@ def _finalize_registration_session(
     create_account 返回只代表创建接口通过，真正可用必须等 chatgpt.com
     写入登录态 cookie 且 /api/auth/session 返回 accessToken。
     """
-    if not str(continue_url or "").strip():
-        raise _RegistrationFailure("缺少 continue_url，无法完成 OAuth 回调", "callback", None)
-
-    logger.info(f"[登录态] 跟随 OAuth 回调：{email}")
+    logger.info("[登录态] 跟随 OAuth 回调：%s", email)
     try:
-        follow_oauth_callback(
-            session,
-            continue_url,
-            referer=callback_referer,
-            user_initiated=callback_user_initiated,
-            include_high_entropy=include_high_entropy,
-            raise_for_status=True,
+        return complete_auth_session(
+            session, continue_url, referer="https://auth.openai.com/",
+            user_initiated=callback_user_initiated, include_high_entropy=include_high_entropy,
+            preserve_fetch_user_on_redirects=preserve_fetch_user_on_redirects,
+            personal_workspace=personal_workspace, session_attempts=_FINALIZE_SESSION_MAX_ATTEMPTS,
+            post_auth_delay=True,
         )
-    except (StopRequested, TooManyRedirects, ValueError):
-        raise
-    except Exception as exc:
-        raise _RegistrationFailure(
-            f"OAuth 回调失败：{exception_summary(exc)}", "callback", None,
-        ) from exc
-
-    human_delay("post_auth")
-
-    attempt = 1
-    while True:
-        logger.info(
-            f"[登录态] 拉取 Session Token：{email} "
-            f"(尝试 {attempt}/{_FINALIZE_SESSION_MAX_ATTEMPTS})"
-        )
-        try:
-            session_info = fetch_session(session, include_high_entropy=include_high_entropy)
-        except (StopRequested, TooManyRedirects):
-            raise
-        except Exception as exc:
-            if attempt == _FINALIZE_SESSION_MAX_ATTEMPTS:
-                raise _RegistrationFailure(
-                    f"拉取 Session Token 重试耗尽：{exception_summary(exc)}", "session", None,
-                ) from exc
-            reset_retryable_circuit(session)
-            backoff = _FINALIZE_SESSION_BACKOFF_BASE ** (attempt - 1)
-            logger.warning(
-                f"[登录态] 拉取 Session Token 失败：{email}，"
-                f"{exception_summary(exc)}，{backoff:.1f}s 后重试"
-            )
-            time.sleep(backoff)
-            attempt += 1
-        else:
-            logger.info(f"[登录态] 已拿到 accessToken：{email}")
-            return session_info, session_info["accessToken"]
+    except AuthSessionError as exc:
+        raise _RegistrationFailure(str(exc), exc.stage, None) from exc.__cause__
 
 
 def _prepare_persisted_email_registration(email: str) -> str | None:
@@ -174,34 +133,6 @@ def _extract_email_verification_mode(result) -> str:
     return str(
         payload.get("email_verification_mode") or result.get("email_verification_mode") or ""
     ).strip().lower()
-
-
-def _has_password_login_capability(state: dict) -> bool:
-    if state.get("classification_source") != "client_auth_session_dump":
-        return True
-    raw_methods = state.get("login_methods")
-    if isinstance(raw_methods, list) and raw_methods:
-        for item in raw_methods:
-            mtype = item.get("type") if isinstance(item, dict) else item
-            if str(mtype or "").strip().lower() == "password":
-                return True
-        return False
-    return "password" in (state.get("login_method_types") or [])
-
-
-def _should_prioritize_existing_password(state: dict, saved_password: str) -> bool:
-    """仅当入口明确停在密码页，或来自 dump(含 password)/log-in 落地时，优先密码验证。"""
-    if not saved_password:
-        return False
-    if get_auth_step(state) == "password":
-        return True
-    source = str(state.get("classification_source") or "").strip().lower()
-    if source == "client_auth_session_dump":
-        return _has_password_login_capability(state)
-    if source == "landing_url":
-        landing = str(state.get("continue_url") or "").lower()
-        return "/log-in" in landing
-    return False
 
 
 def _can_continue_post_signup_profile(email: str, mode: str) -> bool:
@@ -293,37 +224,11 @@ def _classify_registration_entry(
     return state
 
 
-def _deliver_existing_otp(
-    session: BrowserSession, state: dict, *, use_passwordless: bool,
-) -> tuple[dict, float, str]:
-    """为已有账号分支下发邮箱验证码并返回更新后的状态、起始时间戳与 Referer。"""
-    otp_after_ts = time.time()
-    if use_passwordless:
-        next_state = send_passwordless_otp(session, include_high_entropy=True)
-        referer = get_auth_continue_url(next_state) or "https://auth.openai.com/email-verification"
-        return next_state, otp_after_ts, referer
-
-    send_email_otp(
-        session,
-        referer="https://auth.openai.com/create-account/password",
-        include_high_entropy=True,
-    )
-    next_state = {
-        **state,
-        "kind": "existing",
-        "step": "otp",
-        "page": {"type": "email_otp_verification", "payload": {}},
-        "continue_url": "https://auth.openai.com/email-verification",
-        "otp_delivery_required": False,
-        "classification_source": "existing_otp_sent",
-    }
-    return next_state, otp_after_ts, "https://auth.openai.com/email-verification"
-
 def _safe_registration_error_message(exc: Exception) -> str:
     """仅输出注册编排生成的说明或结构化异常摘要。"""
     if isinstance(exc, (SentinelRequestError, SentinelSDKError)):
         return "Sentinel flow 执行失败"
-    return str(exc) if isinstance(exc, _RegistrationFailure) else exception_summary(exc)
+    return str(exc) if isinstance(exc, (_RegistrationFailure, LoginFlowError)) else exception_summary(exc)
 
 
 def _validate_registration_otp(session, email, otp_after_ts, otp_code, state, *, include_high_entropy=False):
@@ -416,6 +321,7 @@ def _setup_registration_totp(
             raise RuntimeError("TOTP 快路径失败，慢路径需要已保存的 OpenAI 登录密码") from fast_exc
         reauth_session = BrowserSession(proxy=session.proxy, server_device_id=True)
         try:
+            initialize_server_device(reauth_session)
             secret = setup_2fa(
                 reauth_session,
                 email,
@@ -572,8 +478,6 @@ def _run_registration_round(
         progress["auth_step"] = "credential_lookup"
         credentials = db.get_account_credentials(email)
         totp_secret = credentials.get("totp_secret") or credentials.get("pending_tfa_secret")
-        registration_landing_url = state.get("continue_url") or authorize_final_url
-        callback_referer = registration_landing_url
         post_signup_onboarding = False
 
         if kind in ("new_password", "new_passwordless"):
@@ -618,92 +522,38 @@ def _run_registration_round(
                     # 设置密码已切换 challenge，不能使用此前给入的验证码。
                     otp_code = None
         elif kind == "existing":
-            post_signup_onboarding = _can_continue_post_signup_profile(
-                email, _extract_email_verification_mode(state),
-            )
-            initial_passwordless_pending = bool(state.get("passwordless_email_otp_send_pending"))
             saved_password = credentials.get("registration_password")
             password = saved_password or credentials.get("registration_password_candidate") or ""
-            can_try_password = _should_prioritize_existing_password(state, password)
-            entry_step = get_auth_step(state)
-            if entry_step == "unknown" and state.get("classification_source") in (
-                "landing_url", "client_auth_session_dump",
-            ):
-                entry_step = str(state.get("step") or "unknown").strip().lower()
-            otp_sent = False
 
-            if can_try_password and entry_step in ("password", "otp"):
-                progress["auth_step"] = "password"
-                try:
-                    state = verify_login_password(
-                        session,
-                        password,
-                        header_profile=HeaderProfile.STANDARD,
-                        include_high_entropy=True,
-                    )
-                except PasswordRejectedError as exc:
-                    progress["password_state"] = "rejected"
-                    exc_result = exc.result if isinstance(exc.result, dict) else {}
-                    if initial_passwordless_pending and urlsplit(
-                        get_auth_continue_url(exc_result)
-                    ).path != "/api/accounts/email-otp/send":
-                        progress["auth_step"] = "otp"
-                        state, otp_after_ts, callback_referer = _deliver_existing_otp(
-                            session, state, use_passwordless=True,
-                        )
-                        otp_sent = True
-                    else:
-                        otp_after_ts = time.time()
-                        state = request_login_otp(session, exc.result, include_high_entropy=True)
-                        otp_sent = True
-                        callback_referer = get_auth_continue_url(state) or "https://auth.openai.com/email-verification"
-                else:
-                    progress["password_state"] = "verified"
-                    progress["password_effective"] = True
-                    if not saved_password:
-                        registration_password = password
-                    if _can_continue_post_signup_profile(email, _extract_email_verification_mode(state)):
-                        post_signup_onboarding = True
-            elif state.get("passwordless_email_otp_send_pending"):
-                progress["auth_step"] = "otp"
-                state, otp_after_ts, callback_referer = _deliver_existing_otp(
-                    session, state, use_passwordless=True,
-                )
-                otp_sent = True
-            elif state.get("otp_delivery_required"):
-                progress["auth_step"] = "otp"
-                state, otp_after_ts, callback_referer = _deliver_existing_otp(
-                    session, state, use_passwordless=False,
-                )
-                otp_sent = True
-            elif get_auth_step(state) == "password":
-                progress["auth_step"] = "password"
-                otp_after_ts = time.time()
-                state = request_login_otp(session, state, include_high_entropy=True)
-                otp_sent = True
-                callback_referer = get_auth_continue_url(state) or "https://auth.openai.com/email-verification"
+            def observe_login_state(current_state: dict) -> None:
+                nonlocal post_signup_onboarding
+                if _can_continue_post_signup_profile(email, _extract_email_verification_mode(current_state)):
+                    post_signup_onboarding = True
 
-            if get_auth_step(state) == "otp":
-                if urlsplit(get_auth_continue_url(state)).path == "/api/accounts/email-otp/send":
-                    progress["auth_step"] = "otp"
-                    otp_after_ts = time.time()
-                    state = request_login_otp(session, state, include_high_entropy=True)
-                    otp_sent = True
-                elif not otp_sent and (
-                    bool(state.get("passwordless_email_otp_send_pending"))
-                    or bool(state.get("otp_delivery_required"))
-                ):
-                    progress["auth_step"] = "otp"
-                    state, otp_after_ts, callback_referer = _deliver_existing_otp(
-                        session,
-                        state,
-                        use_passwordless=bool(state.get("passwordless_email_otp_send_pending")),
-                    )
-                    otp_sent = True
+            result = continue_existing_login(
+                session, state, password=password, totp_secret=totp_secret,
+                otp_after_ts=otp_after_ts, otp_code=otp_code, progress=progress,
+                on_state=observe_login_state,
+                validate_otp=lambda current_state, after_ts, code: _validate_registration_otp(
+                    session, email, after_ts, code, current_state, include_high_entropy=True,
+                ),
+                finalize=lambda url, _referer: _finalize_registration_session(
+                    session, url, email,
+                    include_high_entropy=True, personal_workspace=True,
+                ),
+            )
+            state = result.state
+            if not saved_password and progress.get("password_effective"):
+                registration_password = password
+            if result.session_info is not None:
+                session_info, access_token = result.session_info, result.access_token
+                progress["authenticated"] = True
 
         visited = set()
-        while True:
+        while not progress["authenticated"]:
             step = get_auth_step(state)
+            if step == "workspace":
+                step = "callback"  # 新号与获准续建沿用通用回调选区。
             progress["auth_step"] = step
             if step in visited or step not in ("otp", "totp", "profile", "callback"):
                 raise _RegistrationFailure(
@@ -719,7 +569,6 @@ def _run_registration_round(
                     email, _extract_email_verification_mode(state),
                 ):
                     post_signup_onboarding = True
-                callback_referer = "https://auth.openai.com/email-verification"
             elif step == "totp":
                 state = verify_login_totp(
                     session,
@@ -728,7 +577,6 @@ def _run_registration_round(
                     header_profile=HeaderProfile.STANDARD,
                     include_high_entropy=True,
                 )
-                callback_referer = "https://auth.openai.com/mfa"
             elif step == "profile":
                 if kind == "existing" and not post_signup_onboarding:
                     raise _RegistrationFailure(
@@ -748,15 +596,13 @@ def _run_registration_round(
                             session,
                             workspace_id,
                             referer="https://auth.openai.com/",
-                            include_high_entropy=True,
                         )
                         state = {**(state if isinstance(state, dict) else {}), "continue_url": next_url}
-                callback_referer = "https://auth.openai.com/about-you"
             else:
                 session_info, access_token = _finalize_registration_session(
                     session, get_auth_continue_url(state), email,
-                    callback_referer=callback_referer if kind == "existing" else "https://auth.openai.com/",
-                    callback_user_initiated=kind == "existing",
+                    callback_user_initiated=True,
+                    preserve_fetch_user_on_redirects=kind in ("new_password", "new_passwordless"),
                     include_high_entropy=True,
                 )
                 progress["authenticated"] = True

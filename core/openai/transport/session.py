@@ -602,15 +602,17 @@ class BrowserSession:
             "tracestate": f"dd=s:1;o:{self.datadog_origin}",
         }
 
-    def _attach_auth_rum_headers(self, headers: dict) -> dict:
-        """Auth Web JSON 接口头：HAR 中只出现 RUM/trace/access-flow，不带 oai-client-*。"""
-        # 浏览器每个 fetch 都创建新的 span，而不是整个登录链复用同一 trace。
-        self.datadog_trace_id = str(random.getrandbits(64) or 1)
-        self.datadog_parent_id = str(random.getrandbits(64) or 1)
-        headers.update(self.get_trace_context_headers())
+    def _attach_auth_rum_headers(self, headers: dict, *, include_trace: bool = True) -> dict:
+        """Auth fetch 始终附加关联 ID，诊断 trace 可按端点关闭。"""
+        if include_trace:
+            # 浏览器每个 fetch 都创建新的 span，而不是整个登录链复用同一 trace。
+            self.datadog_trace_id = str(random.getrandbits(64) or 1)
+            self.datadog_parent_id = str(random.getrandbits(64) or 1)
+            headers.update(self.get_trace_context_headers())
         headers["x-access-flow-invocation-id"] = str(uuid.uuid4())
         headers["x-openai-document-navigation-id"] = self.document_navigation_id
-        headers.update(self.get_datadog_headers())
+        if include_trace:
+            headers.update(self.get_datadog_headers())
         return headers
 
     def rotate_document_navigation_id(self) -> str:
@@ -746,7 +748,7 @@ class BrowserSession:
     ) -> dict:
         self._attach_accept_header(
             headers,
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,"
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/jxl,image/avif,image/webp,image/apng,"
             "*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
         )
         self._attach_fetch_metadata(
@@ -861,8 +863,9 @@ class BrowserSession:
         header_profile: HeaderProfile = HeaderProfile.STANDARD,
         content_type: str | None = "application/json",
         auth_page: str | None = None,
+        include_trace: bool = True,
     ) -> dict:
-        """Auth JSON fetch；RUM 按请求生成，文档 ID 仅取当前会话值。"""
+        """Auth JSON fetch；关联 ID 始终保留，可选 trace 按请求生成。"""
         target_login = header_profile is HeaderProfile.PASSWORD_TOTP_LOGIN
         headers = self._get_browser_profile_headers()
         self._attach_high_entropy_client_hints(headers, include_high_entropy or target_login)
@@ -871,7 +874,7 @@ class BrowserSession:
             origin="https://auth.openai.com", priority=not target_login,
         )
         self._attach_auth_page_header(headers, auth_page)
-        return self._attach_auth_rum_headers(headers)
+        return self._attach_auth_rum_headers(headers, include_trace=include_trace)
 
     def get_auth_navigate_headers(
         self, referer: str = "https://chatgpt.com/", user_initiated: bool = True,

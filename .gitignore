@@ -107,3 +107,5 @@ run/
 
 # 原始抓包可能含会话凭据，统一保存在本地 captures/
 captures/
+
+all.txt

@@ -28,7 +28,7 @@
 - 正文聚焦请求头、请求体和 query 的**字段集合、取值差异、生成来源与跨请求传递**。SHOULD 使用“请求｜位置/字段｜NetLog 值或来源证据｜本地值及构造来源｜结论”五列表格。只展开差异和来源未明项，一致项合并说明，共用字段只解释一次。MUST NOT 强制使用六列实现对照或逐端点八维判定。
 - 字段来源核对 MUST 覆盖所有相关字段，不限于 Sentinel：包括 UA / Client Hints、语言与时区画像、设备 ID、Cookie / Set-Cookie、CSRF、OAuth state / PKCE、auth-session logging ID、document-navigation ID、invocation ID、trace / RUM、Origin / Referer、Fetch Metadata，以及请求体和 query 的输入来源。
 - 浏览器指纹的版本值 MAY 与捕获不同，但每个相关请求的指纹头字段名及是否出现 MUST 逐项核对；版本、平台、品牌等值差异仍须记录。MUST 区分 HTTP 头画像、SDK 的 JS 环境与传输后端指纹，不得仅因共享配置便断言等同真实浏览器。
-- 主链业务请求 MUST 带齐六项高熵 Client Hints，Sentinel `/req` MUST 不带高熵 Client Hints。注册从正式 CSRF 起显式选择，新号业务、条件路径、回调各跳及最终 session 延续同一画像。预热和其他共享消费者沿用各自开关。捕获中的高熵字段及缺失状态按实际记录描述，服务端接受情况须由对应实测支持。
+- 主链业务请求 MUST 带齐六项高熵 Client Hints；`POST /api/accounts/workspace/select` 是端点例外，MUST 省略六项高熵并保留当前画像适用的低熵头；Sentinel `/req` MUST 不带高熵 Client Hints。注册从正式 CSRF 起显式选择，新号业务、条件路径、回调各跳及最终 session 延续同一画像，选区例外不得改变后续请求的高熵策略。预热和其他共享消费者沿用各自开关。捕获中的高熵字段及缺失状态按实际记录描述，服务端接受情况须由对应实测支持。
 - “值相同”与“来源一致” MUST 分开判断。来源结论须有响应到请求的内容匹配或源码赋值 / 调用证据。浏览器内部生成算法、随机源、画像选择和 JS 运行时行为缺少证据时，直接写“无法判断”。
 - Sentinel 仅展开在本次捕获内有内容匹配消费者的 challenge，注明“challenge → 消费者”的序号、端点及 flow；SO 元数据不得当作 SO token。省略未匹配 challenge 不代表请求未发生、token 未被消费或捕获范围外没有消费者。
 - 辅助请求仅在解释字段来源、状态传递或必要差异时列出并标明“辅助请求”。响应只保留证明字段来路或后续消费所需内容。

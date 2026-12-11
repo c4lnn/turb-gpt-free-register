@@ -368,7 +368,7 @@ def _validate_reauth_with_retry(
                     email_source=email_source,
                 )
             human_delay("otp_input")
-            continue_url = _validate_reauth_otp(session, current_otp)
+            continue_url = get_auth_continue_url(_validate_reauth_otp(session, current_otp))
             if not continue_url:
                 raise RuntimeError("重认证 OTP 验证响应缺少 continue_url")
             return str(continue_url)

@@ -222,6 +222,32 @@ class AccountLivenessTests(unittest.TestCase):
                          ["same-origin", "same-origin", "cross-site", "cross-site"])
         self.assertEqual([c.kwargs.get("stream") for c in cb_calls], [None, None, True, True])
         session.post.assert_called_once()
+        self.assertEqual([call.args[0] for call in session.get.call_args_list], [
+            "https://auth.openai.com/authorize/continue?state=live",
+            "https://auth.openai.com/workspace?id=ws-live",
+            "https://chatgpt.com/api/auth/callback/openai?code=live",
+            "https://chatgpt.com/", "https://chatgpt.com/api/auth/session",
+        ])
+        high_entropy = {
+            "sec-ch-ua-full-version", "sec-ch-ua-full-version-list", "sec-ch-ua-platform-version",
+            "sec-ch-ua-arch", "sec-ch-ua-bitness", "sec-ch-ua-model",
+        }
+        for index, call in enumerate(session.get.call_args_list):
+            headers = {key.lower(): value for key, value in call.kwargs["headers"].items()}
+            self.assertEqual(headers["priority"], "u=0, i" if index < 4 else "u=1, i")
+            self.assertFalse(high_entropy.intersection(headers))
+            self.assertNotIn("content-type", headers)
+        fetch_headers = {key.lower(): value for key, value in session.get.call_args_list[-1].kwargs["headers"].items()}
+        self.assertNotIn("sec-fetch-user", fetch_headers)
+        self.assertEqual(fetch_headers["sec-fetch-site"], "same-origin")
+        select_headers = {key.lower(): value for key, value in session.post.call_args.kwargs["headers"].items()}
+        self.assertEqual(select_headers["priority"], "u=1, i")
+        self.assertEqual(select_headers["sec-ch-ua"], '"Chromium";v="152"')
+        self.assertEqual(select_headers["sec-ch-ua-mobile"], "?0")
+        self.assertEqual(select_headers["sec-ch-ua-platform"], '"macOS"')
+        self.assertEqual(select_headers["x-openai-document-navigation-id"], "doc-live")
+        self.assertFalse(high_entropy.intersection(select_headers))
+        self.assertNotIn("sec-fetch-user", select_headers)
         self.assertEqual(json.loads(session.post.call_args.kwargs["data"]), {"workspace_id": "ws-live"})
 
     def test_fingerprint_identity_is_pinned_when_session_is_recreated_in_one_attempt(self):
