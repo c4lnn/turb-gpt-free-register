@@ -18,8 +18,10 @@ from pathlib import Path
 import threading
 from urllib.parse import urlencode, urljoin, urlparse
 
-import pyotp
 from requests.exceptions import HTTPError, TooManyRedirects
+
+from core.openai.account.totp_enrollment import EnrollmentRefusal, enroll_totp, twofa_stage
+from core.openai.auth.auth_flow import AuthActions, AuthContext, AuthEntry, AuthFlowError, AuthPurpose, run_auth_flow
 
 from core.openai.transport.session import BrowserSession, HeaderProfile, attach_sentinel_credentials, reset_retryable_circuit
 from core.infra.humanize import delay as human_delay
@@ -422,7 +424,7 @@ def _clear_twofa_session_circuit(
         session.blocked_until = 0.0
         session.blocked_reason = ""
     if blocked_reason:
-        logger.info("[2FA] 已清理%s产生的熔断状态：%s", source, blocked_reason)
+        logger.info("[2FA] 已清理%s产生的熔断状态", source)
 
 
 _RETRYABLE_REAUTH_HINTS = (
@@ -432,8 +434,20 @@ _RETRYABLE_REAUTH_HINTS = (
 )
 
 
+class TwofaDeviceContextError(RuntimeError):
+    """重认证设备身份错误，仅携带固定原因，不含 Cookie 或设备值。"""
+
+    def __init__(self, reason: str):
+        super().__init__("重认证缺少唯一有效设备 Cookie" if reason == "cookie_unavailable"
+                         else "重认证设备身份发生变化")
+        self.reason = reason
+        self.twofa_stage = "reauth"
+
+
 def _is_retryable_reauth_error(exc: BaseException) -> bool:
     """仅重试限流、服务端错误和传输故障，不重试普通业务 4xx。"""
+    if isinstance(exc, TwofaDeviceContextError):
+        return False
     response = getattr(exc, "response", None)
     try:
         status = int(getattr(response, "status_code", 0) or 0)
@@ -445,7 +459,9 @@ def _is_retryable_reauth_error(exc: BaseException) -> bool:
     return any(hint in text for hint in _RETRYABLE_REAUTH_HINTS)
 
 
-def _trigger_reauth_with_retry(session: BrowserSession, email: str) -> str:
+def _trigger_reauth_with_retry(
+    session: BrowserSession, email: str, *, bind_device_from_csrf: bool = False,
+) -> str:
     """对 CSRF + signin 阶段的临时故障执行有限指数退避重试。"""
     from config import twofa as _twofa_cfg
 
@@ -456,13 +472,32 @@ def _trigger_reauth_with_retry(session: BrowserSession, email: str) -> str:
         getattr(_twofa_cfg, "TWOFA_REAUTH_RETRY_DELAY", 3.0) or 0.0
     )))
     last_exc: BaseException | None = None
+    if bind_device_from_csrf:
+        bound_device_id: str | None = None
+
+        def prepare_device() -> None:
+            nonlocal bound_device_id
+            check_stop_requested()
+            device_id = session.get_server_device_id()
+            if bound_device_id is None:
+                if not device_id:
+                    raise TwofaDeviceContextError("cookie_unavailable")
+                bound_device_id = device_id
+                session.device_id = device_id
+                logger.info("[2FA] 重认证设备身份已绑定（来源=ChatGPT Cookie）")
+            elif device_id != bound_device_id:
+                raise TwofaDeviceContextError("identity_changed")
 
     for attempt in range(1, max_attempts + 1):
         try:
-            auth_url = _trigger_reauth(session, email)
+            auth_url = _trigger_reauth(
+                session, email, before_signin=prepare_device if bind_device_from_csrf else None,
+            )
             if attempt > 1:
                 logger.info("[2FA] 重认证发起重试成功：attempt=%s/%s", attempt, max_attempts)
             return auth_url
+        except StopRequested:
+            raise
         except Exception as exc:
             last_exc = exc
             retryable = _is_retryable_reauth_error(exc)
@@ -508,6 +543,8 @@ def _follow_reauth_with_retry(session: BrowserSession, auth_url: str) -> str:
             if attempt > 1:
                 logger.info("[2FA] authorize 导航重试成功：attempt=%s/%s", attempt, max_attempts)
             return result
+        except StopRequested:
+            raise
         except Exception as exc:
             retryable = _is_retryable_reauth_error(exc)
             if attempt >= max_attempts or not retryable:
@@ -548,6 +585,8 @@ def _warm_auth_document_for_reauth(session: BrowserSession) -> None:
                 logger.info("[2FA] Auth document 预热完成")
                 return
             logger.info("[2FA] Auth document 预热返回 HTTP %s，保留响应 Cookie", status)
+        except StopRequested:
+            raise
         except Exception as exc:
             logger.debug("[2FA] Auth document 预热异常：%s", exception_summary(exc))
         _clear_twofa_session_circuit(session, source="Auth document 预热")
@@ -556,7 +595,7 @@ def _warm_auth_document_for_reauth(session: BrowserSession) -> None:
     logger.info("[2FA] Auth document 预热未通过，继续正式 authorize 重试链")
 
 
-def _trigger_reauth(session: BrowserSession, email: str) -> str:
+def _trigger_reauth(session: BrowserSession, email: str, *, before_signin=None) -> str:
     """
     步骤2-3: 发起密码重认证，返回 OpenAI authorize URL。
     重定向链会自动触发邮箱发送一份新的 OTP（用于 2FA 重认证）。
@@ -567,6 +606,9 @@ def _trigger_reauth(session: BrowserSession, email: str) -> str:
     csrf_resp.raise_for_status()
     csrf_token = csrf_resp.json()["csrfToken"]
     logger.info("[2FA] 重认证 CSRF token 已获取")
+    if before_signin is not None:
+        before_signin()
+        check_stop_requested()
 
     # POST /api/auth/signin/openai 带 reauth 参数
     query = {
@@ -706,113 +748,6 @@ def _validate_reauth_otp(
 
 
 
-def _build_mfa_post_headers(
-    session: BrowserSession,
-    access_token: str,
-    *,
-    include_high_entropy: bool = False,
-) -> dict:
-    """构造 ChatGPT MFA POST 请求头，显式携带同源 Origin 并按需透传高熵 CH。"""
-    headers = session.get_chatgpt_headers(
-        referer="https://chatgpt.com/",
-        include_high_entropy=include_high_entropy,
-        origin="https://chatgpt.com",
-    )
-    headers.setdefault("origin", "https://chatgpt.com")
-    headers["authorization"] = f"Bearer {access_token}"
-    return headers
-
-
-def _enroll_totp(
-    session: BrowserSession,
-    access_token: str,
-    *,
-    include_high_entropy: bool = False,
-) -> tuple[str, str]:
-    """
-    步骤6: 注册 TOTP，返回 (secret, session_id)
-    """
-    url = "https://chatgpt.com/backend-api/accounts/mfa/enroll"
-    headers = _build_mfa_post_headers(
-        session, access_token, include_high_entropy=include_high_entropy,
-    )
-
-    body = json.dumps({"factor_type": "totp"})
-
-    logger.info("[2FA] 注册 TOTP...")
-    resp = session.post(url, headers=headers, data=body)
-    if resp.status_code != 200:
-        logger.error("[2FA] enroll 失败，status=%s", resp.status_code)
-        resp.raise_for_status()
-    data = resp.json()
-    secret = data.get("secret")
-    session_id = data.get("session_id")
-    if not secret or not session_id:
-        raise RuntimeError("enroll 响应缺少 secret 或 session_id")
-    logger.info("[2FA] TOTP secret 已获取，secret_present=%s", bool(secret))
-    return secret, session_id
-
-
-def _activate_totp(
-    session: BrowserSession,
-    access_token: str,
-    secret: str,
-    session_id: str,
-    *,
-    include_high_entropy: bool = False,
-) -> bool:
-    """
-    步骤7: 用 secret 生成 6 位 TOTP 码，仅接受 HTTP 200，不校验响应 JSON。
-    """
-    url = "https://chatgpt.com/backend-api/accounts/mfa/user/activate_enrollment"
-    headers = _build_mfa_post_headers(
-        session, access_token, include_high_entropy=include_high_entropy,
-    )
-
-    totp_code = pyotp.TOTP(secret).now()
-    body = json.dumps({
-        "code": totp_code,
-        "factor_type": "totp",
-        "session_id": session_id,
-    })
-
-    logger.info("[2FA] 激活 enrollment，code_present=%s", bool(totp_code))
-    resp = session.post(url, headers=headers, data=body)
-    if resp.status_code != 200:
-        logger.error("[2FA] activate 失败，status=%s", resp.status_code)
-        resp.raise_for_status()
-        raise HTTPError(f"TOTP 激活失败: HTTP {resp.status_code}", response=resp)
-    return True
-
-
-def _verify_mfa_after_activation(
-    session: BrowserSession,
-    access_token: str,
-    *,
-    include_high_entropy: bool = False,
-) -> None:
-    """HTTP 200 即接受 activation；复核失败只记诊断，不降级绑定结果。"""
-    from core.openai.auth.openai_auth import get_mfa_enabled
-    try:
-        enabled = (
-            get_mfa_enabled(session, access_token, include_high_entropy=True)
-            if include_high_entropy
-            else get_mfa_enabled(session, access_token)
-        )
-        if enabled:
-            logger.info("[2FA] activation 后 mfa_info 确认已启用")
-        else:
-            logger.warning("[2FA] activation HTTP 200，但 mfa_info 仍报告未启用")
-    except StopRequested:
-        raise
-    except Exception as exc:
-        logger.warning("[2FA] activation HTTP 200，但 mfa_info 复核失败: %s", exception_summary(exc))
-
-
-def _persist_pending_secret(on_pending_secret, secret: str) -> None:
-    if on_pending_secret is None:
-        return
-    on_pending_secret(secret)
 
 
 def setup_2fa_inline(
@@ -822,17 +757,15 @@ def setup_2fa_inline(
     on_pending_secret=None,
     include_high_entropy: bool = False,
 ) -> str:
-    """复用刚注册的会话完成 enroll/activate；返回 secret，失败由调用方回落。"""
-    token = str(access_token or "").strip()
-    if not token:
-        raise RuntimeError("同会话 TOTP 快路径缺少 access_token")
-    high_entropy_kwargs = {"include_high_entropy": True} if include_high_entropy else {}
-    secret, session_id = _enroll_totp(session, token, **high_entropy_kwargs)
-    _persist_pending_secret(on_pending_secret, secret)
-    human_delay("form")
-    _activate_totp(session, token, secret, session_id, **high_entropy_kwargs)
-    _verify_mfa_after_activation(session, token, **high_entropy_kwargs)
-    return secret
+    """注册业务入口：借用当前授权，pending 交付失败直接阻断绑定。"""
+    return enroll_totp(
+        session, access_token, on_pending_secret=on_pending_secret,
+        include_high_entropy=include_high_entropy,
+    )
+
+
+class MissingTotpSecretError(RuntimeError):
+    """远端已启用，无法从本地恢复凭据。"""
 
 
 def setup_2fa(
@@ -847,6 +780,7 @@ def setup_2fa(
     try_existing_access_token: bool = False,
     skip_if_mfa_enabled: bool = False,
     on_already_enabled=None,
+    bind_device_from_csrf: bool = False,
 ) -> str:
     """
     完整的 2FA 设置流程。
@@ -858,7 +792,8 @@ def setup_2fa(
         session: 已完成注册的会话
         email: 账号邮箱（用作 login_hint）
         otp_code: 邮箱验证码（None 则按上述策略获取）
-        access_token: 可选，复用现有 accessToken 预热登录态（None 则走纯重认证）
+        access_token: 主动设置优先用现有令牌查询；未启用优先查询的调用方可用它预热。
+        bind_device_from_csrf: 主动设置重认证在正式 CSRF 后绑定真实设备，其他入口保持原策略。
 
     Returns:
         TOTP secret（Base32 字符串），可直接用于 pyotp.TOTP() 生成 6 位动态码
@@ -876,33 +811,39 @@ def setup_2fa(
         get_mfa_enabled, probe_registration_state, request_login_otp,
         request_sentinel_token, build_sentinel_header,
     )
-    from core.openai.auth.existing_login import continue_existing_login
+
+    def recover_secret() -> str:
+        with twofa_stage("recover_secret"):
+            secret = str(on_already_enabled() or "").strip() if on_already_enabled else ""
+            if not secret:
+                raise MissingTotpSecretError("已确认 TOTP 启用，但本地没有可恢复 secret")
+            return secret
 
     if try_existing_access_token and access_token:
+        logger.info("[2FA] 使用现有 AT 初查 MFA 状态")
         try:
-            logger.info("[2FA] 独立补设先使用账号现有 access token")
-            existing_enabled = get_mfa_enabled(session, access_token)
-            if existing_enabled:
-                if on_already_enabled is None:
-                    raise RuntimeError("现有 access token 已确认 TOTP 启用，但没有本地恢复回调")
-                recovered_secret = str(on_already_enabled() or "").strip()
-                if not recovered_secret:
-                    raise RuntimeError("现有 access token 已确认 TOTP 启用，但本地没有可恢复 secret")
-                return recovered_secret
-            secret, session_id = _enroll_totp(session, access_token)
-            _persist_pending_secret(on_pending_secret, secret)
-            human_delay("form")
-            _activate_totp(session, access_token, secret, session_id)
-            _verify_mfa_after_activation(session, access_token)
-            return secret
-        except StopRequested:
-            raise
-        except Exception as exc:
-            logger.warning("[2FA] 现有 access token 的 MFA 尝试失败，回退慢路径：%s: %s",
-                           type(exc).__name__, str(exc)[:180])
-            _clear_twofa_session_circuit(session, source="现有 AT MFA 尝试")
-
-    if access_token:
+            with twofa_stage("mfa_initial"):
+                enabled = get_mfa_enabled(session, access_token, require_http_200=True)
+        except HTTPError as exc:
+            if exc.response is None or exc.response.status_code != 401:
+                raise
+            logger.info("[2FA] MFA 初查收到 HTTP 401，跳过旧 AT 预热，进入重认证")
+        else:
+            if enabled:
+                logger.info("[2FA] MFA 初查 HTTP 200：已启用，恢复本地密钥")
+                return recover_secret()
+            logger.info("[2FA] MFA 初查 HTTP 200：未启用，使用现有 AT 绑定")
+            try:
+                return enroll_totp(session, access_token, on_pending_secret=on_pending_secret,
+                                   require_http_200=True)
+            except EnrollmentRefusal as exc:
+                if (getattr(exc, "twofa_stage", None) != "enroll" or exc.response is None
+                        or exc.recent_auth_required is not True or exc.all_attempts_unwritten is not True):
+                    raise
+                logger.info("[2FA] 首次登记明确未写入且要求近期认证")
+        # 两个分支共用下方唯一一次认证；不预热旧 AT，不在新 AT 路径捕获回退条件。
+        _clear_twofa_session_circuit(session, source="现有 AT MFA 尝试")
+    elif access_token:
         try:
             logger.info("[2FA] 使用现有 accessToken 预热登录态...")
             authenticated_bootstrap(session, access_token, strict=False)
@@ -911,19 +852,24 @@ def setup_2fa(
         except StopRequested:
             raise
         except Exception as exc:
-            logger.warning("[2FA] accessToken 预热失败，继续重认证：%s: %s", type(exc).__name__, str(exc)[:180])
+            logger.warning("[2FA] accessToken 预热失败，继续重认证：%s", type(exc).__name__)
         finally:
             _clear_twofa_session_circuit(session, source="可选预热")
 
 
-    logger.info("[2FA] 阶段1：发起密码重认证")
-    reauth_otp_after_ts = time.time()
-    auth_url = _trigger_reauth_with_retry(session, email)
-    human_delay("api")
-    _follow_reauth_with_retry(session, auth_url)
-    logger.info("[2FA] 重认证落点已获取")
+    reauth_otp_after_ts = 0.0
 
-    state = probe_registration_state(session, email, strict=True)
+    def initialize(ctx):
+        nonlocal reauth_otp_after_ts
+        logger.info("[2FA] 阶段1：发起密码重认证")
+        reauth_otp_after_ts = time.time()
+        auth_url = _trigger_reauth_with_retry(session, email, bind_device_from_csrf=bind_device_from_csrf)
+        human_delay("api")
+        _follow_reauth_with_retry(session, auth_url)
+        # 2FA 重认证即使已知 authorize 落点，也必须严格探测。
+        state = probe_registration_state(session, email)
+        ctx.callback_referer = get_auth_continue_url(state) or "https://auth.openai.com/"
+        return state
 
     def validate_otp(state: dict, after_ts: float, code: str | None) -> dict:
         if code is None:
@@ -959,35 +905,68 @@ def setup_2fa(
             )
             return _validate_twofa_otp_with_retry(session, fresh, header, so_header)
 
-    result = continue_existing_login(
-        session, state, password=password or "", otp_after_ts=reauth_otp_after_ts,
-        otp_code=otp_code, reauth=True, validate_otp=validate_otp,
-        finalize=lambda url, referer: complete_auth_session(
-            session, url, referer=referer, personal_workspace=True,
-        ),
+    from core.openai.auth.openai_auth import (
+        get_auth_continue_url, get_auth_step, select_personal_workspace_id,
+        select_workspace_continue_url, verify_login_password,
     )
+
+    def verify_password(ctx):
+        logger.info("[2FA] 重认证进入密码验证")
+        if not str(password or "").strip():
+            raise AuthFlowError("服务端要求密码验证，但账号没有已保存的 OpenAI 登录密码", stage="password")
+        state = verify_login_password(session, password.strip(), header_profile=HeaderProfile.STANDARD)
+        if get_auth_step(state) == "otp" and otp_code is None:
+            state = request_login_otp(session, state, resend=False)
+        return state
+
+    def verify_otp(ctx):
+        logger.info("[2FA] 重认证进入邮箱验证")
+        state = ctx.state
+        if state.get("otp_delivery_required") and otp_code is None:
+            state = request_login_otp(session, state, resend=False)
+        state = validate_otp(state, reauth_otp_after_ts, otp_code)
+        ctx.callback_referer = "https://auth.openai.com/email-verification"
+        return state
+
+    def workspace(ctx):
+        payload = (ctx.state.get("page") or {}).get("payload") or {}
+        workspace_id = select_personal_workspace_id(payload.get("workspaces"))
+        url = select_workspace_continue_url(
+            session, workspace_id, referer="https://auth.openai.com/", require_personal=True,
+        )
+        ctx.callback_referer = "https://auth.openai.com/workspace"
+        return {"continue_url": url}
+
+    def finalize(ctx):
+        info, _token = complete_auth_session(
+            session, get_auth_continue_url(ctx.state), referer=ctx.callback_referer,
+            personal_workspace=True,
+        )
+        return info
+
+    with twofa_stage("reauth"):
+        result = run_auth_flow(
+            AuthContext(session, email, AuthPurpose.TWOFA_REAUTH, AuthEntry.TWOFA_REAUTH),
+            AuthActions(initialize=initialize, password=verify_password, otp=verify_otp,
+                        workspace=workspace, finalize=finalize),
+        )
     new_token = result.access_token
     if on_access_token is not None:
-        on_access_token(str(new_token).strip())
+        with twofa_stage("persist_token"):
+            on_access_token(str(new_token).strip())
     human_delay("api")
-    if skip_if_mfa_enabled:
-        already_enabled = get_mfa_enabled(session, new_token)
-        if already_enabled:
-            if on_already_enabled is None:
-                raise RuntimeError("慢路径确认 TOTP 已启用，但没有本地恢复回调")
-            recovered_secret = str(on_already_enabled() or "").strip()
-            if not recovered_secret:
-                raise RuntimeError("慢路径确认 TOTP 已启用，但本地没有可恢复 secret")
-            return recovered_secret
+    if try_existing_access_token or skip_if_mfa_enabled:
+        logger.info("[2FA] 重认证完成，使用新 AT 复查 MFA 状态")
+        with twofa_stage("mfa_recheck"):
+            enabled = (get_mfa_enabled(session, new_token, require_http_200=True)
+                       if try_existing_access_token else get_mfa_enabled(session, new_token))
+        if enabled:
+            logger.info("[2FA] MFA 复查已启用，恢复本地密钥")
+            return recover_secret()
 
     logger.info("[2FA] 阶段2：开始 enroll TOTP")
-    secret, session_id = _enroll_totp(session, new_token)
-    _persist_pending_secret(on_pending_secret, secret)
-    human_delay("form")
-    _activate_totp(session, new_token, secret, session_id)
-    _verify_mfa_after_activation(session, new_token)
-    logger.info("[2FA] TOTP 激活完成，secret_present=%s", bool(secret))
-    return secret
+    return enroll_totp(session, new_token, on_pending_secret=on_pending_secret,
+                       require_http_200=try_existing_access_token)
 
 
 def save_account_data(

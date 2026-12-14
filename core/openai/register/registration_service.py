@@ -57,13 +57,13 @@ def _random_display_name() -> str:
     return random_display_name()
 
 
-def _prepare_registration_args() -> tuple[str | None, str, str]:
+def _prepare_registration_args(email: str | None = None) -> tuple[str | None, str, str]:
     """复用 CLI 的默认规则，为旧 Web 任务入口补齐注册参数。"""
     # 用模块属性读，支持 WebUI 热加载
     from config import register as _r, email as _e
     from core.openai.register.profile_utils import generate_random_birthday
 
-    email = str(getattr(_r, "REGISTER_EMAIL", "") or "").strip()
+    email = email or str(getattr(_r, "REGISTER_EMAIL", "") or "").strip()
     name = str(getattr(_r, "REGISTER_NAME", "") or "").strip()
     # WebUI/配置里有时会把空值存成 "-"，这不是合法 OpenAI 显示名，按空处理并自动生成
     if name in {"-", "—", "无", "空", "none", "None", "null", "NULL"}:
@@ -106,21 +106,24 @@ def _release_unconsumed_job_email(
         settle_email_on_failure(
             email,
             reusable=reusable,
+            require_owner=True,
             note=f"任务失败: {reason[:180]}",
         )
     except Exception as exc:
         logger.error("[Service] 处理未消耗邮箱失败: %s", exception_summary(exc))
 
 
-def _release_stopped_job_email(job_id: int, email: str | None) -> None:
+def _release_stopped_job_email(job_id: int, email: str | None, *, acquired: bool = False) -> None:
     """释放该任务仍占用的邮箱。临时邮箱清理进程上下文。"""
     if not email:
         return
     try:
-        if db.release_stopped_registration_email(email, job_id=job_id) is None:
-            from core.mail.email_provider import release_email, resolve_email_source
+        if db.release_stopped_registration_email(email, job_id=job_id) is None and acquired:
+            from core.mail.email_provider import release_email
+            from core.mail.cf_temp_mail_client import get_account_context as get_cf_context
+            from core.mail.remail_client import get_account_context as get_remail_context
 
-            if (resolve_email_source(email) in {"cloudflare", "remail"}
+            if ((get_cf_context(email) or get_remail_context(email))
                     and not db.is_complete_account(db.get_account_by_email(email))):
                 release_email(email, status="failed", note="用户手动停止")
     except Exception as exc:
@@ -227,11 +230,25 @@ def _run_one_job(job_id: int, log_file: str) -> None:
         db.update_job(job_id, status="running", started_at=datetime.now().isoformat(timespec="seconds"))
 
     email = str(current.get("email") or "").strip() or None
+    acquired_email = None
+    acquisition = None
 
-    def _on_email_acquired(acquired_email: str) -> None:
-        nonlocal email
-        email = acquired_email
-        db.update_job(job_id, email=email)
+    def _on_email_acquired(actual_email: str) -> None:
+        nonlocal email, acquired_email, acquisition
+        # 先捕获实际领取结果：持久化回调失败时仍能按真实占用收尾。
+        email = acquired_email = actual_email
+        claim = db.get_registration_email_claim(email, job_id=job_id)
+        if claim:
+            acquisition = {key: claim[key] for key in ("email", "pool_kind", "pool_id")}
+        else:
+            from core.mail.cf_temp_mail_client import get_account_context as get_cf_context
+            from core.mail.remail_client import get_account_context as get_remail_context
+
+            source = "cloudflare" if get_cf_context(email) else "remail" if get_remail_context(email) else None
+            if source is None or db.get_registration_email_claim(email) is not None:
+                raise RuntimeError("实际领取的邮箱已不再归属当前任务")
+            acquisition = {"email": email.casefold(), "pool_kind": "temporary", "source": source}
+        db.update_job(job_id, email=email, email_acquisition=acquisition)
         logger.info("[Job %s] 已领取邮箱: %s", job_id, email)
 
     try:
@@ -239,13 +256,27 @@ def _run_one_job(job_id: int, log_file: str) -> None:
             logger.info("[Job %s] 开始注册任务", job_id)
             interrupted = False
             try:
-                prepared_email, name, birthday = _prepare_registration_args()
-                email = email or prepared_email
-                db.update_job(job_id, email=email)
-                job_context.check_stop_requested()
-                result = run_registration(
-                    email=email, name=name, birthday=birthday, on_email_acquired=_on_email_acquired,
-                )
+                reserved = current.get("retry_action") == "registration" or bool(current.get("email_acquisition"))
+                claim = db.get_registration_email_claim(email, job_id=job_id) if email else None
+                if reserved and claim is None:
+                    result = {
+                        "error": "原邮箱预占已失效：邮箱不再归属当前任务或已有完整账号",
+                        "error_code": "email_ownership_lost",
+                        "error_stage": "email_binding",
+                        "failure_category": "unknown",
+                    }
+                else:
+                    if claim:
+                        acquired_email = email
+                        acquisition = {key: claim[key] for key in ("email", "pool_kind", "pool_id")}
+                        db.update_job(job_id, email_acquisition=acquisition)
+                    prepared_email, name, birthday = _prepare_registration_args(email) if email else _prepare_registration_args()
+                    email = email or prepared_email
+                    db.update_job(job_id, email=email)
+                    job_context.check_stop_requested()
+                    result = run_registration(
+                        email=email, name=name, birthday=birthday, on_email_acquired=_on_email_acquired,
+                    )
             except job_context.StopRequested:
                 result = {}
                 interrupted = True
@@ -259,21 +290,27 @@ def _run_one_job(job_id: int, log_file: str) -> None:
             if isinstance(result.get("registration"), dict):
                 job_context.record_progress(result["registration"])
             with job_context.registration_job_transition():
-                _finish_registration_job(job_id, result.get("email") or email, result, interrupted)
+                _finish_registration_job(job_id, email or result.get("email"), result, interrupted,
+                                         acquired_email=acquired_email, email_acquisition=acquisition)
     finally:
         job_context.deactivate_job(job_id)
 
 
-def _finish_registration_job(job_id: int, email: str | None, result: dict, interrupted: bool) -> None:
+def _finish_registration_job(
+    job_id: int, email: str | None, result: dict, interrupted: bool, *,
+    acquired_email: str | None, email_acquisition: dict | None,
+) -> None:
     fields = {
         "email": email,
         "account_id": result.get("account_id"),
         "network_traffic": result.get("network_traffic"),
         "registration": job_context.progress(),
+        "email_acquisition": email_acquisition,
         "completed_at": datetime.now().isoformat(timespec="seconds"),
     }
     if interrupted or job_context.is_stop_requested(job_id):
-        _release_stopped_job_email(job_id, email)
+        if acquired_email:
+            _release_stopped_job_email(job_id, acquired_email, acquired=True)
         db.update_job(job_id, status="stopped", error="用户手动停止", **fields)
         logger.warning("[Job %s] 已按用户请求停止", job_id)
         return
@@ -286,7 +323,8 @@ def _finish_registration_job(job_id: int, email: str | None, result: dict, inter
 
     error = str(result.get("error") or "unknown")
     category = result.get("failure_category")
-    _release_unconsumed_job_email(email, error, reusable=(category == "network"))
+    if acquired_email:
+        _release_unconsumed_job_email(acquired_email, error, reusable=(category == "network"))
     db.update_job(
         job_id, status="failed", error=error[:500], error_code=result.get("error_code"),
         error_stage=result.get("error_stage"), failure_category=category, **fields,
@@ -419,7 +457,9 @@ def _account_for_job(job: dict, account_snapshot: dict | None = None) -> dict | 
     return account if db.is_complete_account(account) else None
 
 
-def get_retry_info(job: dict, *, account_snapshot: dict | None = None) -> dict:
+def get_retry_info(
+    job: dict, *, account_snapshot: dict | None = None, email_snapshot: dict | None = None,
+) -> dict:
     """返回给 API/UI 的重试能力描述，不依赖前端猜测错误阶段。"""
     status = str(job.get("status") or "")
     info = {
@@ -466,27 +506,41 @@ def get_retry_info(job: dict, *, account_snapshot: dict | None = None) -> dict:
         })
         return info
 
+    email = str(job.get("email") or "").strip().casefold()
+    claim = (email_snapshot.get(email) if email_snapshot is not None
+             else db.get_registration_email_claim(email))
+    reason = db.registration_retry_reason(job, claim)
+    if reason:
+        info["retry_reason"] = reason
+        return info
     info.update({
         "retryable": True,
         "retry_action": "registration",
-        "retry_label": "重试",
+        "retry_label": "重试原邮箱注册",
     })
     return info
 
 
-def retry_job(job_id: int, workers: int | None = None) -> dict:
-    """智能重试终态任务：未生成账号则重新注册，已有账号则仅补跑 Codex。"""
+def retry_job(job_id: int, workers: int | None = None, *, retry_action: str | None = None) -> dict:
+    """重试原邮箱注册或独立补跑；显式动作不得因页面过期而被替换。"""
+    if retry_action is not None and retry_action not in ("registration", "codex"):
+        return {"ok": False, "error": "重试动作非法", "status": 400}
     source = db.get_job(job_id)
     if source is None:
         return {"ok": False, "error": "任务不存在", "status": 404}
 
     retry_info = get_retry_info(source)
-    if not retry_info["retryable"]:
+    account = _account_for_job(source)
+    # 原邮箱已被本链活动子任务占用时仍由存储层先去重，不把重复点击误判为动作过期。
+    if retry_action is not None and retry_info["retry_action"] != retry_action:
+        if retry_action != "registration" or account is not None:
+            return {"ok": False, "error": "任务资格已变化，请刷新任务列表后选择可用操作", "status": 409}
+    # 注册提交由存储锁内权威复核；即使列表快照因活动子任务占用而拒绝，也要先完成链去重。
+    if not retry_info["retryable"] and account:
         reason = retry_info.get("retry_reason") or f"当前状态不支持重试：{source.get('status')}"
         return {"ok": False, "error": reason, "status": 409}
 
-    action = str(retry_info["retry_action"])
-    account = _account_for_job(source)
+    action = str(retry_action or retry_info["retry_action"] or "registration")
     email = str((account or {}).get("email") or source.get("email") or "").strip()
     account_id = int(account["id"]) if account and account.get("id") is not None else None
     reserved_codex = False
@@ -512,7 +566,13 @@ def retry_job(job_id: int, workers: int | None = None) -> dict:
     except ValueError as exc:
         if reserved_codex:
             codex_retry_service.release(email)
-        return {"ok": False, "error": str(exc), "status": 409}
+        reason = f"{exc}，请刷新任务列表" if retry_action is not None else str(exc)
+        return {"ok": False, "error": reason, "status": 409}
+    except Exception:
+        if reserved_codex:
+            codex_retry_service.release(email)
+        logger.exception("[Service] 重试任务存储提交失败")
+        return {"ok": False, "error": "重试任务保存失败，未提交执行", "status": 500}
 
     if not created:
         if reserved_codex:
@@ -527,14 +587,9 @@ def retry_job(job_id: int, workers: int | None = None) -> dict:
             "job": job,
         }
 
-    # network 类别失败的注册任务优先复用原邮箱：上一轮已把它回池，或因达上限标 failed。
-    # 认领失败（已被别的任务领走、已停用、已有账号等）时子任务的 email 保持 None，执行时领新邮箱。
-    claimed_original_email = False
-    if (action == "registration" and email
-            and str(source.get("failure_category") or "") == "network"):
-        if db.claim_specific_email(email, job_id=job["id"]):
-            db.update_job(int(job["id"]), email=email)
-            claimed_original_email = True
+    # 注册邮箱已与子任务在同一存储临界区认领完成；执行阶段禁止改领。
+    if action == "registration":
+        email = job["email"]
 
     try:
         if action == "codex":
@@ -549,20 +604,13 @@ def retry_job(job_id: int, workers: int | None = None) -> dict:
         if reserved_codex:
             codex_retry_service.release(email)
             db.update_account_codex_status(email, "failed", f"队列提交失败：{type(exc).__name__}: {exc}"[:500])
-        if claimed_original_email:
-            # 原邮箱已认领为 registering 并归属这个提交失败的子任务，不回滚它会一直被占着。
-            from core.mail.email_provider import settle_email_on_failure
-
-            try:
-                settle_email_on_failure(
-                    email, reusable=False, note="重试任务提交线程池失败，邮箱不可复用",
-                )
-            except Exception:
-                logger.exception("[Service] 重试任务 #%s 提交失败后处理原邮箱失败: %s", job["id"], email)
+        if action == "registration":
+            # 尚未执行的预占仅按子任务归属释放，保留回池计数且不碰后来占用者。
+            _release_stopped_job_email(int(job["id"]), email)
         db.update_job(
             int(job["id"]),
             status="failed",
-            email=email if claimed_original_email else None,
+            email=email,
             error=f"队列提交失败：{type(exc).__name__}: {exc}"[:500],
             failure_category="unknown" if action == "registration" else None,
             completed_at=datetime.now().isoformat(timespec="seconds"),
@@ -594,13 +642,9 @@ def cancel_pending_jobs() -> int:
     now_iso = datetime.now().isoformat(timespec="seconds")
     for job in jobs:
         if job.get("status") == "pending":
-            db.update_job(
-                int(job["id"]),
-                status="cancelled",
-                completed_at=now_iso,
-                error="用户手动取消",
-            )
-            cancelled += 1
+            result = request_stop_job(int(job["id"]))
+            if result.get("state") == "cancelled":
+                cancelled += 1
     logger.info(f"[Service] 已取消 {cancelled} 个排队任务")
     return cancelled
 

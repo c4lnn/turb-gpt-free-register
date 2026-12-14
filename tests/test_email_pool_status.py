@@ -2,7 +2,9 @@
 import json
 import os
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
@@ -80,8 +82,17 @@ class EmailPoolProviderStatusTests(unittest.TestCase):
             "_ACCOUNTS_TXT": "accounts.txt",
             "_TOKENS_TXT": "tokens.txt",
             "_JOBS_JSON": "jobs.json",
+            "_LEGACY_JOBS_JSON": "legacy-jobs.json",
+            "_LEGACY_OUTLOOK_JSON": "legacy-outlook.json",
+            "_LEGACY_ACCOUNTS_JSON": "legacy-accounts.json",
+            "_EMAIL_POOL_LIFECYCLE_JSON": "lifecycle.json",
+            "_LOG_DIR": "logs",
         }.items():
-            self.stack.enter_context(patch.object(db, name, root / filename))
+            path = root / filename
+            self.stack.enter_context(patch.object(db, name, path))
+            if name.endswith("_JSON"):
+                path.write_text("[]", encoding="utf-8")
+        self.stack.enter_context(patch.object(db, "_render_static_viewer"))
 
     def tearDown(self):
         self.stack.close()
@@ -152,31 +163,31 @@ class EmailPoolProviderStatusTests(unittest.TestCase):
 
     def _failed_job(self, address, *, failure_category=None):
         job = db.create_job(email_source="outlook", email=address)
-        db.update_job(job["id"], status="failed", email=address, failure_category=failure_category)
+        # 此夹具表示调用方已经完成过真实领取；无领取证据的场景另行构造，不走这里。
+        claim = db.get_registration_email_claim(address)
+        evidence = {key: claim[key] for key in ("email", "pool_kind", "pool_id")} if claim else None
+        db.update_job(job["id"], status="failed", email=address, failure_category=failure_category,
+                      email_acquisition=evidence)
         return db.get_job(job["id"])
 
-    def test_service_release_marks_failed_and_unknown_failure_retry_takes_new_email(self):
+    def test_service_release_marks_failed_and_missing_category_rejects_registration(self):
         address = "retry-source@example.com"
         self._import_and_claim_outlook(address, job_id=50)
-        registration_service._release_unconsumed_job_email(
-            address, "create failed", reusable=False,
-        )
+        with patch.object(registration_service.job_context, "current_job_id", return_value=50):
+            registration_service._release_unconsumed_job_email(
+                address, "create failed", reusable=False,
+            )
         self.assertEqual(db.get_outlook_by_email(address)["status"], "failed")
 
-        # 没有失败类别的任务等同 unknown：重试不复用原邮箱，执行时领新邮箱。
         source = self._failed_job(address)
         executor = self._RecordingExecutor()
-        with patch.object(registration_service, "get_executor", return_value=executor), \
-                patch.object(db, "claim_specific_email") as claim:
+        with patch.object(registration_service, "get_executor", return_value=executor):
             result = registration_service.retry_job(source["id"], workers=1)
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["retry_action"], "registration")
-        self.assertEqual(len(executor.calls), 1)
-        claim.assert_not_called()
-        retry = db.get_job(result["job"]["id"])
-        self.assertIsNone(retry["email"])
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["status"], 409)
+        self.assertEqual(executor.calls, [])
+        self.assertEqual(len(db.list_jobs()), 1)
         self.assertEqual(db.get_outlook_by_email(address)["status"], "failed")
-        self.assertEqual(retry.get("failure_category"), None)
 
         account_id = db.insert_account(
             email="post@example.com", access_token="at", email_source="outlook"
@@ -241,7 +252,7 @@ class EmailPoolProviderStatusTests(unittest.TestCase):
         self.assertEqual(row["manual_reactivated_from"], "failed")
         self.assertEqual(row["manual_reactivated_by"], f"retry-job-{retry['id']}")
 
-    def test_network_failure_retry_takes_new_email_when_original_is_unusable(self):
+    def test_network_failure_retry_rejects_unusable_original_without_child(self):
         # 原邮箱被人工停用、已被永久删除、或被别的活动任务占用时，重试不复用它，也不改动池行。
         # 邮箱已有完整账号的情形由 get_retry_info 分流到 Codex 补跑，不经过邮箱认领。
         cases = ("disabled", "deleted", "active_job")
@@ -264,10 +275,10 @@ class EmailPoolProviderStatusTests(unittest.TestCase):
                 with patch.object(registration_service, "get_executor", return_value=executor):
                     result = registration_service.retry_job(source["id"], workers=1)
 
-                self.assertTrue(result["ok"])
-                retry = db.get_job(result["job"]["id"])
-                self.assertIsNone(retry["email"], "原邮箱不可用时子任务不应绑定它")
-                self.assertEqual(len(executor.calls), 1)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], 409)
+                self.assertEqual(executor.calls, [])
+                self.assertFalse(any(job.get("parent_job_id") == source["id"] for job in db.list_jobs()))
                 after = db.get_outlook_by_email(address)
                 if case == "deleted":
                     self.assertIsNone(after, "已永久删除的邮箱不能被重试复活")
@@ -275,6 +286,343 @@ class EmailPoolProviderStatusTests(unittest.TestCase):
                 for field in ("status", "registration_job_id", "network_release_count",
                               "status_change_source", "manual_reactivated_from"):
                     self.assertEqual(after[field], before[field], f"{case}: {field} 被改动")
+
+    def _owned_failed_source(self, address, *, category="network", failed=False, legacy=False):
+        source = db.create_job(email_source="outlook")
+        self._import_and_claim_outlook(address, job_id=source["id"])
+        claim = db.get_registration_email_claim(address, job_id=source["id"])
+        evidence = None if legacy else {key: claim[key] for key in ("email", "pool_kind", "pool_id")}
+        db.update_job(source["id"], email=address, email_acquisition=evidence)
+        db.settle_failed_registration_email(address, reusable=True)
+        if failed:
+            db.claim_next_outlook(job_id=source["id"])
+            db.settle_failed_registration_email(address, reusable=False)
+        db.update_job(source["id"], status="failed", failure_category=category)
+        return db.get_job(source["id"])
+
+    def test_unknown_retry_and_legacy_owner_proof_only_reclaim_original(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                source = self._owned_failed_source(f"unknown-{legacy}@example.com",
+                                                   category="unknown", failed=True, legacy=legacy)
+                db.import_outlook_accounts([{"email": "spare@example.com", "password": "pw",
+                                            "client_id": "c", "refresh_token": "r"}])
+                executor = self._RecordingExecutor()
+                with patch.object(registration_service, "get_executor", return_value=executor):
+                    result = registration_service.retry_job(source["id"])
+                self.assertTrue(result["ok"], result)
+                child = result["job"]
+                self.assertEqual(child["email"], source["email"])
+                self.assertEqual(child["email_acquisition"]["email"], source["email"].casefold())
+                self.assertEqual(db.get_outlook_by_email(source["email"])["network_release_count"], 0)
+                self.assertEqual(db.get_outlook_by_email("spare@example.com")["status"], "available")
+                registration_service.request_stop_job(child["id"])
+
+    def test_registration_retry_requires_evidence_not_input_progress_or_password(self):
+        address = "no-proof@example.com"
+        self._import_and_claim_outlook(address, job_id=999)
+        db.settle_failed_registration_email(address, reusable=True)
+        pending_id = db.save_registration_password_candidate(address, "candidate-password")
+        source = db.create_job(email_source="outlook", email=address, account_id=pending_id)
+        db.update_job(source["id"], status="failed", failure_category="network",
+                      registration={"email_acquired": True})
+        before = db.get_outlook_by_email(address)
+        with patch.object(registration_service, "get_executor") as executor:
+            result = registration_service.retry_job(source["id"])
+        self.assertEqual(result["status"], 409)
+        self.assertIn("领取记录", result["error"])
+        executor.assert_not_called()
+        self.assertEqual(db.get_outlook_by_email(address), before)
+        self.assertEqual(len(db.list_jobs()), 1)
+
+    def test_registration_retry_rejects_temporary_and_wrong_pool_identity(self):
+        source = self._owned_failed_source("wrong-identity@example.com")
+        for evidence in (
+            {"email": source["email"], "pool_kind": "temporary", "source": "cloudflare"},
+            {"email": source["email"], "pool_kind": "outlook_emails", "pool_id": 9999},
+        ):
+            with self.subTest(evidence=evidence):
+                db.update_job(source["id"], email_acquisition=evidence)
+                with self.assertRaises(ValueError):
+                    db.create_retry_job(source["id"], job_type="registration", email_source="outlook")
+        temporary = db.create_job(email_source="cloudflare", email="temporary@example.com")
+        db.update_job(temporary["id"], status="failed", failure_category="unknown",
+                      email_acquisition={"email": temporary["email"], "pool_kind": "temporary", "source": "cloudflare"})
+        self.assertEqual(registration_service.retry_job(temporary["id"])["status"], 409)
+        self.assertEqual(len(db.list_jobs()), 2)
+
+    def test_same_chain_duplicate_submissions_reuse_without_rescheduling(self):
+        source = self._owned_failed_source("duplicate@example.com")
+        executor = self._RecordingExecutor()
+        with patch.object(registration_service, "get_executor", return_value=executor):
+            first = registration_service.retry_job(source["id"])
+            second = registration_service.retry_job(source["id"])
+        self.assertTrue(first["created"])
+        self.assertTrue(second["reused"])
+        self.assertEqual(first["job"]["id"], second["job"]["id"])
+        self.assertEqual(len(executor.calls), 1)
+        self.assertEqual(len(db.list_jobs()), 2)
+        self.assertEqual(db.get_outlook_by_email(source["email"])["registration_job_id"], first["job"]["id"])
+
+    def test_automatic_and_manual_claim_race_has_one_owner(self):
+        source = self._owned_failed_source("race@example.com")
+        barrier = threading.Barrier(2)
+
+        def automatic():
+            barrier.wait(timeout=3)
+            return db.claim_next_outlook(job_id=999)
+
+        def manual():
+            barrier.wait(timeout=3)
+            try:
+                return db.create_retry_job(source["id"], job_type="registration", email_source="outlook")[0]
+            except ValueError:
+                return None
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            auto, retry = executor.submit(automatic), executor.submit(manual)
+            auto, retry = auto.result(timeout=3), retry.result(timeout=3)
+        self.assertNotEqual(auto is None, retry is None)
+        owner = 999 if auto is not None else retry["id"]
+        self.assertEqual(db.get_outlook_by_email(source["email"])["registration_job_id"], owner)
+        self.assertEqual(len(db.list_jobs()), 1 if auto else 2)
+
+    def test_concurrent_duplicate_manual_submissions_create_one_child(self):
+        source = self._owned_failed_source("manual-race@example.com")
+        barrier = threading.Barrier(2)
+
+        def retry():
+            barrier.wait(timeout=3)
+            return db.create_retry_job(source["id"], job_type="registration", email_source="outlook")
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            first, second = executor.submit(retry), executor.submit(retry)
+            first, second = first.result(timeout=3), second.result(timeout=3)
+        self.assertEqual(first[0]["id"], second[0]["id"])
+        self.assertEqual(sorted([first[1], second[1]]), [False, True])
+        self.assertEqual(len(db.list_jobs()), 2)
+
+    def test_retry_write_failure_rolls_back_pool_counters_and_child(self):
+        for failed in (False, True):
+            for failing_write in ("_save_jobs", "_save_pool_rows"):
+                with self.subTest(failed=failed, failing_write=failing_write):
+                    source = self._owned_failed_source(f"disk-{failed}-{failing_write}@example.com", failed=failed)
+                    before_jobs = db.list_jobs()
+                    before_pool = db.get_outlook_by_email(source["email"])
+                    save = getattr(db, failing_write)
+                    writes = 0
+
+                    def write_then_fail(*args):
+                        nonlocal writes
+                        writes += 1
+                        save(*args)
+                        if writes == 1:
+                            raise OSError("disk full after write")
+
+                    with patch.object(db, failing_write, side_effect=write_then_fail), \
+                            patch.object(registration_service, "get_executor") as executor:
+                        result = registration_service.retry_job(source["id"])
+                    self.assertEqual(result["status"], 500)
+                    executor.assert_not_called()
+                    self.assertEqual(db.list_jobs(), before_jobs)
+                    self.assertEqual(db.get_outlook_by_email(source["email"]), before_pool)
+
+    def test_retry_queue_failure_releases_only_its_unconsumed_reservation(self):
+        for stolen in (False, True):
+            with self.subTest(stolen=stolen):
+                source = self._owned_failed_source(f"queue-{stolen}@example.com")
+
+                class BrokenExecutor:
+                    def submit(inner, _fn, job_id, _log):
+                        if stolen:
+                            db.release_stopped_registration_email(source["email"], job_id=job_id)
+                            db.claim_next_outlook(job_id=999)
+                        raise RuntimeError("queue closed")
+
+                with patch.object(registration_service, "get_executor", return_value=BrokenExecutor()):
+                    result = registration_service.retry_job(source["id"])
+                self.assertEqual(result["status"], 500)
+                row = db.get_outlook_by_email(source["email"])
+                self.assertEqual(row["network_release_count"], 1)
+                self.assertEqual(row["status"], "registering" if stolen else "available")
+                self.assertEqual(row["registration_job_id"], 999 if stolen else None)
+                self.assertEqual(result["job"]["status"], "failed")
+                self.assertEqual(result["job"]["email"], source["email"])
+
+    def test_retry_execution_owner_loss_fails_before_configuration_or_registration(self):
+        source = self._owned_failed_source("execution-lost@example.com")
+        child, _ = db.create_retry_job(source["id"], job_type="registration", email_source="outlook")
+        db.release_stopped_registration_email(source["email"], job_id=child["id"])
+        db.claim_next_outlook(job_id=999)
+        with patch.object(registration_service, "_prepare_registration_args") as prepare, \
+                patch.object(registration_service, "run_registration") as run:
+            registration_service._run_one_job(child["id"], child["log_file"])
+        prepare.assert_not_called()
+        run.assert_not_called()
+        self.assertEqual(db.get_job(child["id"])["status"], "failed")
+        self.assertIn("预占已失效", db.get_job(child["id"])["error_message"])
+        self.assertEqual(db.get_outlook_by_email(source["email"])["registration_job_id"], 999)
+
+    def test_callback_persistence_failure_still_settles_actual_claim_once(self):
+        address = "callback-failed@example.com"
+        job = db.create_job(email_source="outlook")
+        db.import_outlook_accounts([{"email": address, "password": "mail-secret", "client_id": "c", "refresh_token": "r"}])
+        update = db.update_job
+        failed = False
+
+        def fail_evidence_once(job_id, **kwargs):
+            nonlocal failed
+            if kwargs.get("email_acquisition") and not failed:
+                failed = True
+                raise OSError("evidence write failed")
+            return update(job_id, **kwargs)
+
+        def registration(**kwargs):
+            acquired = db.claim_next_outlook()["email"]
+            kwargs["on_email_acquired"](acquired)
+            self.fail("callback exception must end registration")
+
+        with patch.object(registration_service, "_prepare_registration_args", return_value=(None, "Name", "1990-01-01")), \
+                patch.object(registration_service, "run_registration", side_effect=registration), \
+                patch.object(db, "update_job", side_effect=fail_evidence_once), \
+                patch.object(db, "settle_failed_registration_email", wraps=db.settle_failed_registration_email) as settle:
+            registration_service._run_one_job(job["id"], job["log_file"])
+        settle.assert_called_once()
+        stored = db.get_job(job["id"])
+        self.assertEqual(stored["email"], address)
+        self.assertEqual(stored["email_acquisition"]["pool_kind"], "outlook_emails")
+        self.assertEqual(stored["status"], "failed")
+        self.assertEqual(db.get_outlook_by_email(address)["status"], "failed")
+        self.assertEqual(db.get_outlook_by_email(address)["network_release_count"], 0)
+        self.assertNotIn("mail-secret", json.dumps(stored))
+
+    def test_temporary_acquisition_is_recorded_but_never_eligible_for_pool_retry(self):
+        address = "temporary-callback@example.com"
+        job = db.create_job(email_source="cloudflare")
+
+        def registration(**kwargs):
+            cf_temp_mail_client._CONTEXT_CACHE[address] = cf_temp_mail_client.CFTempMailAccount(
+                email=address, jwt="temporary-secret", domain="example.com")
+            kwargs["on_email_acquired"](address)
+            return {"success": False, "failure_category": "network", "error": "network failure"}
+
+        try:
+            with patch.object(registration_service, "_prepare_registration_args", return_value=(None, "Name", "1990-01-01")), \
+                    patch.object(registration_service, "run_registration", side_effect=registration):
+                registration_service._run_one_job(job["id"], job["log_file"])
+            stored = db.get_job(job["id"])
+            self.assertEqual(stored["email_acquisition"], {"email": address, "pool_kind": "temporary", "source": "cloudflare"})
+            self.assertIsNone(cf_temp_mail_client.get_account_context(address))
+            self.assertEqual(registration_service.retry_job(job["id"])["status"], 409)
+            self.assertNotIn("temporary-secret", json.dumps(stored))
+        finally:
+            cf_temp_mail_client._CONTEXT_CACHE.pop(address, None)
+
+    def test_single_and_bulk_retry_recheck_pool_and_preserve_response_shape(self):
+        client = web_app.create_app(auth_code="test-auth").test_client()
+        headers = {"X-Auth-Code": "test-auth"}
+        good = self._owned_failed_source("api-good@example.com")
+        # 保留两条原池行，第二个来源是明确不可领取的历史任务。
+        bad = db.create_job(email_source="outlook", email="api-bad@example.com")
+        db.import_outlook_accounts([{"email": bad["email"], "password": "pw", "client_id": "c", "refresh_token": "r"}])
+        db.update_job(bad["id"], status="failed", failure_category="unknown")
+        executor = self._RecordingExecutor()
+        with patch.object(registration_service, "get_executor", return_value=executor):
+            response = client.post(f"/api/jobs/{bad['id']}/retry", json={}, headers=headers)
+            self.assertEqual(response.status_code, 409)
+            body = client.post("/api/jobs/retry-bulk", json={"job_ids": [good["id"], bad["id"]]}, headers=headers).get_json()
+            duplicate = client.post(f"/api/jobs/{good['id']}/retry", json={}, headers=headers).get_json()
+        self.assertEqual((body["started_count"], body["reused_count"], body["skipped_count"]), (1, 0, 1))
+        self.assertEqual(body["started"][0]["retry_action"], "registration")
+        self.assertEqual(body["skipped"][0]["id"], bad["id"])
+        self.assertTrue(body["skipped"][0]["reason"])
+        self.assertTrue(duplicate["reused"])
+        self.assertEqual(len(executor.calls), 1)
+
+    def test_single_and_bulk_stale_registration_intent_never_turns_into_codex(self):
+        client = web_app.create_app(auth_code="test-auth").test_client()
+        headers = {"X-Auth-Code": "test-auth"}
+        source = self._owned_failed_source("stale-action@example.com")
+        db.insert_account(email=source["email"], access_token="saved-token", email_source="outlook", codex_status="failed")
+        executor = self._RecordingExecutor()
+        with patch.object(registration_service, "get_executor", return_value=executor), \
+                patch.object(registration_service.codex_retry_service, "reserve") as reserve:
+            response = client.post(f"/api/jobs/{source['id']}/retry",
+                                   json={"retry_action": "registration"}, headers=headers)
+            self.assertEqual(response.status_code, 409)
+            self.assertIn("刷新", response.get_json()["error"])
+            response = client.post("/api/jobs/retry-bulk", json={"job_ids": [source["id"]],
+                "retry_actions": {str(source["id"]): "registration"}}, headers=headers)
+        body = response.get_json()
+        self.assertEqual((body["started_count"], body["skipped_count"]), (0, 1))
+        self.assertIn("刷新", body["skipped"][0]["reason"])
+        reserve.assert_not_called()
+        self.assertEqual(executor.calls, [])
+        self.assertEqual(len(db.list_jobs()), 1)
+
+    def test_explicit_codex_intent_does_not_create_registration(self):
+        source = self._owned_failed_source("codex-intent@example.com")
+        before = db.get_outlook_by_email(source["email"])
+        result = registration_service.retry_job(source["id"], retry_action="codex")
+        self.assertEqual(result["status"], 409)
+        self.assertIn("刷新", result["error"])
+        self.assertEqual(db.get_outlook_by_email(source["email"]), before)
+        self.assertEqual(len(db.list_jobs()), 1)
+
+    def test_automatic_callback_evidence_survives_final_failure_and_retry(self):
+        email = "automatic-proof@example.com"
+        job = db.create_job(email_source="outlook")
+        db.import_outlook_accounts([{"email": email, "password": "pw", "client_id": "c", "refresh_token": "r"}])
+
+        def registration(**kwargs):
+            kwargs["on_email_acquired"](db.claim_next_outlook()["email"])
+            return {"success": False, "failure_category": "network", "error": "network failure"}
+
+        with patch.object(registration_service, "_prepare_registration_args", return_value=(None, "Name", "1990-01-01")), \
+                patch.object(registration_service, "run_registration", side_effect=registration):
+            registration_service._run_one_job(job["id"], job["log_file"])
+        stored = db.get_job(job["id"])
+        self.assertEqual(stored["email"], email)
+        self.assertEqual(stored["email_acquisition"], {"email": email, "pool_kind": "outlook_emails", "pool_id": 1})
+        self.assertEqual(db.get_outlook_by_email(email)["network_release_count"], 1)
+        with patch.object(registration_service, "get_executor", return_value=self._RecordingExecutor()):
+            result = registration_service.retry_job(job["id"], retry_action="registration")
+        self.assertTrue(result["created"])
+        self.assertEqual(result["job"]["email"], email)
+
+    def test_intermediate_saved_password_does_not_block_proven_original_retry(self):
+        source = self._owned_failed_source("password-proof@example.com")
+        pending_id = db.save_registration_password(source["email"], "saved-openai-password")
+        db.update_job(source["id"], account_id=pending_id)
+        with patch.object(registration_service, "get_executor", return_value=self._RecordingExecutor()):
+            result = registration_service.retry_job(source["id"])
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["retry_action"], "registration")
+        self.assertEqual(db.get_outlook_by_email(source["email"])["status"], "registering")
+        credentials = db.get_account_credentials(source["email"])
+        self.assertFalse(credentials["complete"])
+        self.assertEqual(credentials["registration_password"], "saved-openai-password")
+
+    def test_no_claim_failure_and_explicit_input_never_settle_pool(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                job = db.create_job(email_source="outlook", email="manual@example.com" if explicit else None)
+                with patch.object(registration_service, "_prepare_registration_args", return_value=(None, "Name", "1990-01-01")), \
+                        patch.object(registration_service, "run_registration", return_value={"success": False, "failure_category": "network"}), \
+                        patch.object(registration_service, "_release_unconsumed_job_email") as release:
+                    registration_service._run_one_job(job["id"], job["log_file"])
+                release.assert_not_called()
+                self.assertIsNone(db.get_job(job["id"])["email_acquisition"])
+                self.assertFalse(registration_service.get_retry_info(db.get_job(job["id"]))["retryable"])
+
+    def test_cancel_all_releases_preclaimed_original_without_counting_failure(self):
+        source = self._owned_failed_source("cancel-all@example.com")
+        child, _ = db.create_retry_job(source["id"], job_type="registration", email_source="outlook")
+        self.assertEqual(registration_service.cancel_pending_jobs(), 1)
+        self.assertEqual(db.get_job(child["id"])["status"], "cancelled")
+        row = db.get_outlook_by_email(source["email"])
+        self.assertEqual((row["status"], row["network_release_count"]), ("available", 1))
+        self.assertFalse(registration_service.get_retry_info(db.get_job(child["id"]))["retryable"])
 
     def test_delete_keeps_disabled_tombstone_and_reimport_cannot_revive(self):
         db.import_icloud_emails(["tombstone@example.com"])
@@ -428,108 +776,71 @@ class EmailPoolProviderStatusTests(unittest.TestCase):
                 self.assertEqual(getter(email)["network_release_count"], 1)
 
 
-    def test_claim_specific_email_works_for_every_persistent_pool(self):
-        # 回池后的 available 行直接认领；达上限的 failed 行恢复后认领，计数清零、保留恢复痕迹。
-        out, gen, dom, cloud = (
-            "claim-out@example.com", "claim-gen@example.com",
-            "claim-dom@example.com", "claim-icloud@example.com",
-        )
-        db.import_outlook_accounts([{
-            "email": out, "password": "pw", "client_id": "c", "refresh_token": "r",
-        }])
-        db.import_generic_api_emails([{"email": gen, "code_url": "https://code.test/2"}])
-        db.import_icloud_emails([cloud])
-        db.claim_next_outlook(job_id=120)
-        db.claim_next_generic_api_email(job_id=121)
-        db.claim_next_icloud_email(job_id=122)
-        db.claim_next_domain_email(dom, job_id=123)
-        max_count = int(email_config.EMAIL_NETWORK_RELEASE_MAX_COUNT)
-        pools = (
-            ("outlook", out, db.get_outlook_by_email, lambda: db.claim_next_outlook(job_id=131)),
-            ("generic_api", gen, db.get_generic_api_email_by_email,
-             lambda: db.claim_next_generic_api_email(job_id=131)),
-            ("domain", dom, db.get_domain_email_by_email,
-             lambda: db.claim_next_domain_email(dom, job_id=131)),
-            ("icloud", cloud, db.get_icloud_email_by_email, lambda: db.claim_next_icloud_email(job_id=131)),
-        )
-        for pool, email, getter, claim in pools:
-            name = pool
-            with self.subTest(pool=name, state="available"):
-                self.assertTrue(db.settle_failed_registration_email(email, reusable=True))
-                self.assertTrue(db.claim_specific_email(email, job_id=130))
-                row = getter(email)
-                self.assertEqual(row["status"], "registering")
-                self.assertEqual(row["registration_job_id"], 130)
-                self.assertEqual(row["network_release_count"], 1)
-                self.assertIsNone(row["manual_reactivated_from"])
-            with self.subTest(pool=name, state="failed"):
-                # 上面的 subTest 已回池 1 次（计数 1）。再回池到第 max_count - 1 次仍是 available，
-                # 第 max_count 次回池时计数达到上限，邮箱被标 failed 而不是回池。
-                for count in range(2, max_count):
-                    self.assertTrue(db.settle_failed_registration_email(email, reusable=True))
-                    self.assertEqual(getter(email)["status"], "available")
-                    self.assertEqual(getter(email)["network_release_count"], count)
-                    self.assertEqual(claim()["email"].lower(), email, "重新领到的不是目标邮箱")
-                self.assertTrue(db.settle_failed_registration_email(email, reusable=True))
-                before = getter(email)
-                self.assertEqual(before["status"], "failed", "构造前提：回池达上限后邮箱应被标 failed")
-                self.assertEqual(before["network_release_count"], max_count)
-                self.assertTrue(db.claim_specific_email(email, job_id=132))
-                row = getter(email)
-                self.assertEqual(row["status"], "registering")
-                self.assertEqual(row["registration_job_id"], 132)
-                self.assertEqual(row["network_release_count"], 0, "恢复后重新计数")
-                self.assertEqual(row["status_change_source"], "retry")
-                self.assertEqual(row["manual_reactivated_from"], "failed")
-                self.assertEqual(row["manual_reactivated_by"], "retry-job-132")
-                self.assertIsNone(row["note"], "上一轮的失败说明不应带到新任务")
+    def test_retry_creation_claims_each_persistent_pool_with_evidence_and_counters(self):
+        for kind, getter in (
+            ("outlook", db.get_outlook_by_email), ("generic_api", db.get_generic_api_email_by_email),
+            ("domain", db.get_domain_email_by_email), ("icloud", db.get_icloud_email_by_email),
+        ):
+            with self.subTest(kind=kind):
+                email = f"retry-{kind}@example.com"
+                source = db.create_job(email_source=kind)
+                if kind == "outlook":
+                    db.import_outlook_accounts([{"email": email, "password": "pw", "client_id": "c", "refresh_token": "r"}])
+                    claim = lambda: db.claim_next_outlook(job_id=source["id"])
+                elif kind == "generic_api":
+                    db.import_generic_api_emails([{"email": email, "code_url": "https://code.test/retry"}])
+                    claim = lambda: db.claim_next_generic_api_email(job_id=source["id"])
+                elif kind == "domain":
+                    claim = lambda: db.claim_next_domain_email(email, job_id=source["id"])
+                else:
+                    db.import_icloud_emails([email])
+                    claim = lambda: db.claim_next_icloud_email(job_id=source["id"])
+                self.assertEqual(claim()["email"], email)
+                fact = db.get_registration_email_claim(email, job_id=source["id"])
+                evidence = {key: fact[key] for key in ("email", "pool_kind", "pool_id")}
+                db.update_job(source["id"], email=email, email_acquisition=evidence,
+                              status="failed", failure_category="network")
+                db.settle_failed_registration_email(email, reusable=True)
+                first, created = db.create_retry_job(source["id"], job_type="registration", email_source=kind)
+                self.assertTrue(created)
+                self.assertEqual(first["email"], email)
+                self.assertEqual(first["email_acquisition"], evidence)
+                pool_row = getter(email)
+                self.assertEqual(pool_row["network_release_count"], 1)
+                # 构造带非零计数的 failed 原池，下一次重试必须在同一临界区恢复并清零。
+                db.settle_failed_registration_email(email, reusable=False)
+                db.update_job(first["id"], status="failed", failure_category="unknown")
+                second, created = db.create_retry_job(first["id"], job_type="registration", email_source=kind)
+                self.assertTrue(created)
+                pool_row = getter(email)
+                self.assertEqual((pool_row["status"], pool_row["registration_job_id"], pool_row["network_release_count"]),
+                                 ("registering", second["id"], 0))
+                self.assertEqual(pool_row["manual_reactivated_from"], "failed")
+                self.assertEqual(pool_row["manual_reactivated_by"], f"retry-job-{second['id']}")
+                registration_service.request_stop_job(second["id"])
 
-    def test_claim_specific_email_rejects_rows_it_must_not_revive(self):
-        # used / disabled 行、已有完整账号的 failed 行、被活动任务占用的行、不存在的邮箱：一律拒绝，且不改池行。
-        address = "reject-used@example.com"
-        self._import_and_claim_outlook(address, job_id=140)
-        account_id = db.insert_account(email=address, access_token="at", email_source="outlook")
-        self.assertTrue(db.mark_registration_success(address, account_id=account_id))
-        self.assertEqual(db.get_outlook_by_email(address)["status"], "used")
-        before = db.get_outlook_by_email(address)
-        self.assertFalse(db.claim_specific_email(address, job_id=141))
-        self.assertEqual(db.get_outlook_by_email(address), before)
-
-        address = "reject-disabled@example.com"
-        self._import_and_claim_outlook(address, job_id=140)
-        db.settle_failed_registration_email(address, reusable=True)
-        self.assertTrue(db.delete_outlook(address))
-        self.assertEqual(db.get_outlook_by_email(address)["status"], "disabled")
-        before = db.get_outlook_by_email(address)
-        self.assertFalse(db.claim_specific_email(address, job_id=141))
-        self.assertEqual(db.get_outlook_by_email(address), before)
-
-        # restore_email_pool_entry 是人工边界、不查账号；自动重试必须自己挡住「邮箱已有完整账号」。
-        address = "reject-account@example.com"
-        self._import_and_claim_outlook(address, job_id=140)
-        self.assertTrue(db.settle_failed_registration_email(address, reusable=False))
-        db.insert_account(email=address, access_token="at", email_source="outlook")
-        before = db.get_outlook_by_email(address)
-        self.assertEqual(before["status"], "failed", "构造前提：已有账号的 failed 行用于验证账号守卫")
-        self.assertFalse(db.claim_specific_email(address, job_id=141))
-        self.assertEqual(db.get_outlook_by_email(address), before)
-
-        # 行已 failed、但 registration_job_id 仍指向未结束的任务（任务线程还在跑时又标了失败）：
-        # 不恢复也不认领，留给那个任务自己收尾。
-        address = "reject-busy@example.com"
-        owner = db.create_job(email_source="outlook", email=address)
-        self._import_and_claim_outlook(address, job_id=owner["id"])
-        self.assertTrue(db.settle_failed_registration_email(address, reusable=False))
-        before = db.get_outlook_by_email(address)
-        self.assertEqual(before["status"], "failed", "构造前提：行应为 failed")
-        self.assertEqual(before["registration_job_id"], owner["id"], "构造前提：行应指向活动任务")
-        self.assertEqual(db.get_job(owner["id"])["status"], "pending", "构造前提：占用它的任务仍未结束")
-        self.assertFalse(db.claim_specific_email(address, job_id=owner["id"] + 1))
-        self.assertEqual(db.get_outlook_by_email(address), before)
-
-        self.assertFalse(db.claim_specific_email("missing@example.com", job_id=141))
-        self.assertFalse(db.claim_specific_email("", job_id=141))
-        self.assertFalse(db.claim_specific_email(None, job_id=141))
+    def test_retry_creation_never_revives_unavailable_or_occupied_original(self):
+        for state in ("used", "disabled", "deleted", "complete_failed", "registering", "busy_failed"):
+            with self.subTest(state=state):
+                source = self._owned_failed_source(f"reject-{state}@example.com", failed=state == "complete_failed")
+                email = source["email"]
+                if state in {"used", "complete_failed"}:
+                    db.insert_account(email=email, access_token="at", email_source="outlook")
+                elif state == "disabled":
+                    db.delete_outlook(email)
+                elif state == "deleted":
+                    db.delete_outlook(email, physical=True)
+                else:
+                    competitor = db.create_job(email_source="outlook")
+                    db.claim_next_outlook(job_id=competitor["id"])
+                    if state == "busy_failed":
+                        db.settle_failed_registration_email(email, reusable=False)
+                before_pool = db.get_outlook_by_email(email)
+                before_jobs = db.list_jobs()
+                with self.assertRaises(ValueError):
+                    db.create_retry_job(source["id"], job_type="registration", email_source="outlook")
+                self.assertEqual(db.get_outlook_by_email(email), before_pool)
+                self.assertEqual(db.list_jobs(), before_jobs)
 
     # ---- 回池次数上限（D18）----
 
@@ -827,6 +1138,16 @@ class RegistrationJobFailureCategoryTests(unittest.TestCase):
         self.stack.enter_context(patch.object(db, "_JOBS_JSON", self.jobs_json))
         # _new_job_row 会在 _LOG_DIR 下建目录；指向临时目录，不碰仓库里的真实日志目录。
         self.stack.enter_context(patch.object(db, "_LOG_DIR", root / "logs"))
+        for name in (
+            "_ACCOUNTS_JSON", "_LEGACY_ACCOUNTS_JSON", "_OUTLOOK_JSON", "_LEGACY_OUTLOOK_JSON",
+            "_GENERIC_API_EMAIL_JSON", "_DOMAIN_EMAIL_JSON", "_ICLOUD_EMAIL_JSON", "_LEGACY_JOBS_JSON",
+            "_EMAIL_POOL_LIFECYCLE_JSON", "_OUTLOOK_TXT", "_GENERIC_API_EMAIL_TXT", "_ACCOUNTS_TXT", "_TOKENS_TXT",
+        ):
+            path = root / name
+            self.stack.enter_context(patch.object(db, name, path))
+            if name.endswith("_JSON"):
+                path.write_text("[]", encoding="utf-8")
+        self.stack.enter_context(patch.object(db, "_render_static_viewer"))
 
     def tearDown(self):
         self.stack.close()
@@ -856,10 +1177,10 @@ class RegistrationJobFailureCategoryTests(unittest.TestCase):
         self.assertEqual(row["status"], "failed")
 
     def test_retry_job_does_not_inherit_failure_category(self):
-        # 重试子任务是新的任务行，不继承原任务的失败类别。
+        # Codex 子任务不继承原任务类别；注册子任务另有真实邮箱领取前置条件。
         source = db.create_job(email_source="outlook", email="job@example.com")
         db.update_job(source["id"], status="failed", error="x", failure_category="network")
-        child, created = db.create_retry_job(source["id"], job_type="registration", email_source="outlook")
+        child, created = db.create_retry_job(source["id"], job_type="codex_retry", email_source="outlook")
         self.assertTrue(created)
         self.assertIsNone(child["failure_category"])
         self.assertIsNone(db.get_job(child["id"])["failure_category"])
@@ -867,7 +1188,7 @@ class RegistrationJobFailureCategoryTests(unittest.TestCase):
         self.assertEqual(db.get_job(source["id"])["failure_category"], "network")
 
     def test_legacy_job_record_reads_as_none(self):
-        # 引入该字段之前写入的任务记录没有这个键。读取方按 None 处理（等同 unknown），
+        # 引入该字段之前写入的任务记录没有这个键。读取方按 None 处理（不等同 unknown），
         # 所以这里断言的是读取合同 .get("failure_category")，而不是键是否存在。
         self.jobs_json.write_text(json.dumps([{
             "id": 7,
@@ -953,8 +1274,8 @@ class RegistrationJobFailureCategoryTests(unittest.TestCase):
         self.assertIsNone(row.get("failure_category"))
 
 
-    def test_retry_after_startup_recovery_takes_new_email(self):
-        # 收口出来的任务没有失败类别，重试时不会复用原邮箱：子任务执行时领新邮箱。
+    def test_retry_after_startup_recovery_rejects_registration(self):
+        # 收口不是失败分类，不能为无类别的停止/取消任务创建新的注册任务。
         for previous, recovered in (("pending", "cancelled"), ("running", "stopped")):
             with self.subTest(previous=previous):
                 # 上一轮 retry_job 留下的 pending 子任务不能进入本轮收口。
@@ -974,18 +1295,13 @@ class RegistrationJobFailureCategoryTests(unittest.TestCase):
                         self.calls.append((fn, args))
 
                 executor = _Executor()
-                with patch.object(db, "_ACCOUNTS_JSON", Path(self.temp.name) / f"accounts-{previous}.json"), \
-                        patch.object(registration_service, "get_executor", return_value=executor), \
-                        patch.object(db, "claim_specific_email") as claim:
+                with patch.object(registration_service, "get_executor", return_value=executor):
                     result = registration_service.retry_job(source["id"], workers=1)
 
-                self.assertTrue(result["ok"], result.get("error"))
-                self.assertEqual(result["retry_action"], "registration")
-                child = db.get_job(result["job"]["id"])
-                self.assertEqual(child["job_type"], "registration")
-                self.assertIsNone(child["email"], "收口后的重试不复用原邮箱")
-                self.assertEqual(len(executor.calls), 1)
-                claim.assert_not_called()
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], 409)
+                self.assertEqual(len(db.list_jobs()), 1)
+                self.assertEqual(executor.calls, [])
                 self.assertIsNone(db.get_job(source["id"]).get("failure_category"))
 
 
@@ -1003,8 +1319,21 @@ class EmailPoolApiStatusTests(unittest.TestCase):
             "_ICLOUD_EMAIL_JSON": "icloud.json",
             "_ACCOUNTS_JSON": "accounts.json",
             "_JOBS_JSON": "jobs.json",
+            "_LEGACY_JOBS_JSON": "legacy-jobs.json",
+            "_LEGACY_OUTLOOK_JSON": "legacy-outlook.json",
+            "_LEGACY_ACCOUNTS_JSON": "legacy-accounts.json",
+            "_EMAIL_POOL_LIFECYCLE_JSON": "lifecycle.json",
+            "_OUTLOOK_TXT": "outlook.txt",
+            "_GENERIC_API_EMAIL_TXT": "generic.txt",
+            "_ACCOUNTS_TXT": "accounts.txt",
+            "_TOKENS_TXT": "tokens.txt",
+            "_LOG_DIR": "logs",
         }.items():
-            self.stack.enter_context(patch.object(db, name, root / filename))
+            path = root / filename
+            self.stack.enter_context(patch.object(db, name, path))
+            if name.endswith("_JSON"):
+                path.write_text("[]", encoding="utf-8")
+        self.stack.enter_context(patch.object(db, "_render_static_viewer"))
         for name in (
             "recover_interrupted_plan_checks",
             "recover_interrupted_live_checks",

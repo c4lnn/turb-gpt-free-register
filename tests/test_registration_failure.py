@@ -9,7 +9,6 @@ from core.infra.job_context import StopRequested
 from core.openai.auth.openai_auth import (
     AccountUnusableError,
     PasswordRegistrationRejectedError,
-    PasswordRejectedError,
     SentinelRequestError,
 )
 from core.openai.auth.sentinel_runner import SentinelSDKError
@@ -26,6 +25,7 @@ from core.openai.register.registration_geo import (
     CATEGORY_GEO_PARSE,
     CATEGORY_GEO_SERVICE,
     CATEGORY_PROXY,
+    CATEGORY_REGISTRATION_COUNTRY,
     STAGE_DETECT,
     STAGE_VALIDATE,
     RegistrationGeoError,
@@ -138,14 +138,16 @@ class CloudflareChallengeTests(unittest.TestCase):
     def test_http_error_without_response_is_unknown(self):
         self.assertEqual(classify_failure(requests_exceptions.HTTPError("x")), FailureCategory.UNKNOWN)
 
-    def test_409_and_5xx_are_unknown(self):
-        for status in (409, 429, 500, 502, 503):
+    def test_non_200_http_failures_without_challenge_are_unknown(self):
+        for status in (201, 204, 301, 302, 303, 307, 308, 400, 401, 403,
+                       409, 422, 429, 500, 502, 503, 599):
             with self.subTest(status=status):
                 self.assertEqual(classify_failure(_http_error(status)), FailureCategory.UNKNOWN)
 
     def test_response_status_is_not_inspected_when_cf_mitigated_is_present(self):
         # 判定只看响应头，不看状态码：带 cf-mitigated: challenge 的响应无论状态码都归 network。
-        for status in (403, 409, 503):
+        for status in (201, 204, 301, 302, 303, 307, 308, 400, 401, 403,
+                       409, 422, 429, 500, 502, 503, 599):
             with self.subTest(status=status):
                 error = _http_error(status, {"cf-mitigated": CF_CHALLENGE})
                 self.assertEqual(classify_failure(error), FailureCategory.NETWORK)
@@ -201,7 +203,7 @@ class GeoFailureTests(unittest.TestCase):
 
     def test_other_geo_failures_are_unknown(self):
         for category in (CATEGORY_GEO_MISMATCH, CATEGORY_GEO_INCOMPLETE,
-                         CATEGORY_GEO_SERVICE, CATEGORY_GEO_PARSE):
+                         CATEGORY_GEO_SERVICE, CATEGORY_GEO_PARSE, CATEGORY_REGISTRATION_COUNTRY):
             with self.subTest(category=category):
                 self.assertEqual(classify_failure(_geo_error(category)), FailureCategory.UNKNOWN)
 
@@ -210,6 +212,10 @@ class OtherFailureTests(unittest.TestCase):
     def test_account_unusable_is_account(self):
         error = AccountUnusableError("x", "account_banned")
         self.assertEqual(classify_failure(error), FailureCategory.ACCOUNT)
+
+    def test_unclassified_authorize_landing_is_not_a_network_failure(self):
+        error = _RegistrationFailure("timeout HTTP 403", "classification", "authorize_landing_unknown")
+        self.assertEqual(classify_failure(error), FailureCategory.UNKNOWN)
 
     def test_registration_failure_is_unknown(self):
         self.assertEqual(classify_failure(_RegistrationFailure("x", "probe", "classification_probe_failed")),
@@ -221,9 +227,25 @@ class OtherFailureTests(unittest.TestCase):
         self.assertEqual(classify_failure(AccountUnusableError("dump dead", "account_banned")), FailureCategory.ACCOUNT)
         self.assertEqual(classify_failure(_http_error(403, {"cf-mitigated": CF_CHALLENGE})), FailureCategory.NETWORK)
 
-    def test_password_rejections_are_unknown(self):
-        self.assertEqual(classify_failure(PasswordRejectedError("x")), FailureCategory.UNKNOWN)
+    def test_password_registration_rejection_is_unknown(self):
         self.assertEqual(classify_failure(PasswordRegistrationRejectedError("x")), FailureCategory.UNKNOWN)
+
+    def test_account_unusable_takes_precedence_over_challenge_response(self):
+        error = AccountUnusableError("x", "account_banned")
+        error.response = _response(403, {"cf-mitigated": CF_CHALLENGE})
+        self.assertEqual(classify_failure(error), FailureCategory.ACCOUNT)
+
+    def test_password_error_body_does_not_change_http_failure_category(self):
+        for headers, expected in (({}, FailureCategory.UNKNOWN),
+                                  ({"cf-mitigated": CF_CHALLENGE}, FailureCategory.NETWORK)):
+            with self.subTest(headers=headers):
+                response = _response(401, headers)
+                response._content = (
+                    b'{"error":{"code":"invalid_password","message":"Incorrect password"},'
+                    b'"continue_url":"https://auth.openai.com/api/accounts/email-otp/send"}'
+                )
+                error = requests_exceptions.HTTPError("Incorrect password", response=response)
+                self.assertEqual(classify_failure(error), expected)
 
     def test_stop_requested_is_unknown(self):
         self.assertEqual(classify_failure(StopRequested("stop")), FailureCategory.UNKNOWN)

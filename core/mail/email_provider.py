@@ -291,6 +291,7 @@ def settle_email_on_failure(
     *,
     reusable: bool,
     note: str | None = None,
+    require_owner: bool = False,
 ) -> bool:
     """注册失败后按失败类别决定邮箱去向。
 
@@ -317,5 +318,7 @@ def settle_email_on_failure(
         db.get_icloud_email_by_email,
     ):
         if getter(target) is not None:
-            return db.settle_failed_registration_email(target, reusable=reusable, note=note)
+            return db.settle_failed_registration_email(
+                target, reusable=reusable, note=note, require_owner=require_owner,
+            )
     return release_email_if_unconsumed(target, note=note)

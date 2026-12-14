@@ -5,11 +5,14 @@ import uuid
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlparse
 from requests import HTTPError, Response
 from requests.cookies import RequestsCookieJar, create_cookie
 
 from config import browser as browser_config
+import core.openai.account.account_export as account_export
 import core.openai.auth.openai_auth as openai_auth
+import core.openai.auth.sentinel_runner as sentinel_runner
 import core.openai.codex.codex_oauth as codex_oauth
 from core.openai.transport.session import BrowserSession, HeaderProfile
 
@@ -113,6 +116,8 @@ class _ProtocolSession(BrowserSession):
 
     def post(self, url, *, headers, data=None, allow_redirects=False):
         self.posts.append((url, headers, data, allow_redirects))
+        if url.endswith("/authorize/continue"):
+            return _Response(payload={"page": {"type": "login_password"}})
         if url.endswith("/sentinel/req"):
             return _Response(payload={"token": "challenge", "persona": "p"})
         return _Response(payload={"continue_url": "/api/accounts/email-otp/send"})
@@ -168,21 +173,22 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
                     sdk.return_value.__enter__.return_value.requirements.return_value = "proof"
                     sdk.return_value.__enter__.return_value.solve.return_value = ("sentinel-token", None)
                     with patch.object(openai_auth, "build_sentinel_header", return_value=("sentinel-token", None)):
-                        openai_auth.probe_registration_state(session, "register@example.test", **options)
+                        openai_auth.probe_registration_state(session, "register@example.test")
                 self.assertEqual(sum(url.endswith("/sentinel/req") for url, *_ in session.posts), 1)
                 business = [headers for _url, headers, _redirects in session.gets]
                 for url, headers, data, redirects in session.posts:
                     if url.endswith("/sentinel/req"):
                         self.assertTrue(expected.keys().isdisjoint(headers))
                         self.assertNotIn("x-access-flow-invocation-id", headers)
+                    elif url.endswith("/authorize/continue"):
+                        self.assertTrue(expected.keys().isdisjoint(headers))
+                        self.assertEqual(json.loads(data), {"username": {"kind": "email", "value": "register@example.test"}})
+                        self.assertEqual(headers["openai-sentinel-token"], "sentinel-token")
                     else:
                         business.append(headers)
                         if url.endswith("/resend"):
                             self.assertIsNone(data)
                             self.assertFalse(redirects)
-                        if url.endswith("/authorize/continue"):
-                            self.assertEqual(json.loads(data), {"username": {"kind": "email", "value": "register@example.test"}})
-                            self.assertEqual(headers["openai-sentinel-token"], "sentinel-token")
                 for headers in business:
                     if enabled:
                         self.assertEqual({key: headers[key] for key in expected}, expected)
@@ -595,7 +601,7 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
                 openai_auth, "request_sentinel_token",
                 return_value=self._solved_response(session, "authorize_continue"),
             ), patch.object(session, "post", return_value=_Response(payload=response)):
-                state = openai_auth.probe_registration_state(session, "user@example.test", strict=True)
+                state = openai_auth.probe_registration_state(session, "user@example.test")
             self.assertEqual(state["step"], "workspace")
             self.assertEqual(state["kind"], "existing")
             self.assertEqual(state["page"], response["page"])
@@ -616,7 +622,7 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
                 return_value=self._solved_response(session, "authorize_continue"),
             ), patch.object(session, "post", return_value=_Response(payload=response)):
                 with self.assertRaisesRegex(RuntimeError, "未知登录落点"):
-                    openai_auth.probe_registration_state(session, "user@example.test", strict=True)
+                    openai_auth.probe_registration_state(session, "user@example.test")
         session = _ProtocolSession()
         response = {"continue_url": "/workspace", "page": {"payload": {
             "workspaces": [{"kind": "personal", "id": "personal"}],
@@ -624,7 +630,7 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         with patch.object(openai_auth, "request_sentinel_token", return_value=self._solved_response(
             session, "authorize_continue",
         )), patch.object(session, "post", return_value=_Response(payload=response)):
-            state = openai_auth.probe_registration_state(session, "user@example.test", strict=True)
+            state = openai_auth.probe_registration_state(session, "user@example.test")
         self.assertEqual(state["step"], "workspace")
         self.assertEqual(state["page"], response["page"])
 
@@ -670,7 +676,7 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         self.assertEqual(state["step"], "otp")
         self.assertTrue(state["otp_delivery_required"])
 
-    def test_probe_omits_so_when_required_for_registration_and_reauth(self):
+    def test_reauth_probe_omits_so_when_required(self):
         class ProbeSession(_ProtocolSession):
             def post(self, url, *, headers, data=None, allow_redirects=False):
                 super().post(url, headers=headers, data=data, allow_redirects=allow_redirects)
@@ -679,44 +685,29 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
                     "continue_url": "https://auth.openai.com/log-in/password",
                 })
 
-        for strict in (False, True):
-            for so_case in ("missing", "valid", "invalid"):
-                with self.subTest(strict=strict, so_case=so_case):
-                    session = ProbeSession()
-                    proof = self._solved_response(
-                        session, "authorize_continue", so_required=True,
-                        include_so=so_case == "valid",
-                    )
-                    if so_case == "invalid":
-                        proof["_sentinel_so_header"] = "invalid-so"
-                    context = {}
-                    if not strict:
-                        context = {
-                            "referer": "https://auth.openai.com/",
-                            "screen_hint": "signup",
-                        }
-                    with patch.object(openai_auth, "request_sentinel_token", return_value=proof):
-                        state = openai_auth.probe_registration_state(
-                            session, "user@example.test", strict=strict, **context,
-                        )
-                    self.assertEqual(state["step"], "password")
-                    self.assertEqual(len(session.posts), 1)
-                    url, headers, body, _ = session.posts[0]
-                    self.assertEqual(url, "https://auth.openai.com/api/accounts/authorize/continue")
-                    expected_body = {
-                        "username": {"kind": "email", "value": "user@example.test"},
-                    }
-                    if not strict:
-                        expected_body["screen_hint"] = "signup"
-                    self.assertEqual(json.loads(body), expected_body)
-                    expected_referer = (
-                        "https://auth.openai.com/" if not strict
-                        else "https://auth.openai.com/create-account"
-                    )
-                    self.assertEqual(headers["referer"], expected_referer)
-                    self.assertEqual(json.loads(headers["openai-sentinel-token"]),
-                                     json.loads(proof["_sentinel_header"]))
-                    self.assertNotIn("openai-sentinel-so-token", headers)
+        for so_case in ("missing", "valid", "invalid"):
+            with self.subTest(so_case=so_case):
+                session = ProbeSession()
+                proof = self._solved_response(
+                    session, "authorize_continue", so_required=True,
+                    include_so=so_case == "valid",
+                )
+                if so_case == "invalid":
+                    proof["_sentinel_so_header"] = "invalid-so"
+                with patch.object(openai_auth, "request_sentinel_token", return_value=proof):
+                    state = openai_auth.probe_registration_state(session, "user@example.test")
+                self.assertEqual(state["step"], "password")
+                self.assertEqual(len(session.posts), 1)
+                url, headers, body, _ = session.posts[0]
+                self.assertEqual(url, "https://auth.openai.com/api/accounts/authorize/continue")
+                expected_body = {
+                    "username": {"kind": "email", "value": "user@example.test"},
+                }
+                self.assertEqual(json.loads(body), expected_body)
+                self.assertEqual(headers["referer"], "https://auth.openai.com/create-account")
+                self.assertEqual(json.loads(headers["openai-sentinel-token"]),
+                                 json.loads(proof["_sentinel_header"]))
+                self.assertNotIn("openai-sentinel-so-token", headers)
 
     def test_probe_rejects_invalid_main_credentials_before_request(self):
         for defect in ("missing", "flow", "device", "challenge", "proof"):
@@ -772,16 +763,15 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         self.assertEqual(state["step"], "otp")
         self.assertTrue(state["otp_delivery_required"])
 
-    def test_probe_registration_state_unknown_page_type_is_existing_otp(self):
-        session = _ProtocolSession()
-        response = _Response(payload={"page": {"type": "unrecognized_page"}})
-        with patch.object(openai_auth, "request_sentinel_token", return_value={}), \
-                patch.object(openai_auth, "build_sentinel_header", return_value=("sentinel", None)), \
-                patch.object(session, "post", return_value=response):
-            state = openai_auth.probe_registration_state(session, "user@example.com")
-        self.assertEqual(state["kind"], "existing")
-        self.assertEqual(state["step"], "otp")
-        self.assertTrue(state["otp_delivery_required"])
+    def test_reauth_probe_rejects_invalid_or_unknown_state(self):
+        for payload, reason in ((["invalid"], "响应结构无效"),
+                                ({"page": {"type": "unrecognized_page"}}, "未知登录落点")):
+            session = _ProtocolSession()
+            with self.subTest(payload=payload), patch.object(
+                openai_auth, "request_sentinel_token", return_value=self._solved_response(session, "authorize_continue"),
+            ), patch.object(session, "post", return_value=_Response(payload=payload)):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    openai_auth.probe_registration_state(session, "user@example.test")
 
     def test_probe_registration_state_create_password_continue_url_is_new(self):
         session = _ProtocolSession()
@@ -794,7 +784,7 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         self.assertEqual(state["step"], "password")
         self.assertFalse(state["otp_delivery_required"])
 
-    def test_probe_registration_state_malformed_json_falls_back_to_new(self):
+    def test_reauth_probe_rejects_malformed_json(self):
         class MalformedResponse(_Response):
             def json(self):
                 raise ValueError("invalid json")
@@ -803,9 +793,8 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         with patch.object(openai_auth, "request_sentinel_token", return_value={}), \
                 patch.object(openai_auth, "build_sentinel_header", return_value=("sentinel", None)), \
                 patch.object(session, "post", return_value=MalformedResponse()):
-            state = openai_auth.probe_registration_state(session, "user@example.com")
-        self.assertEqual(state["kind"], "new_password")
-        self.assertEqual(state["classification_source"], "probe_parse_fallback")
+            with self.assertRaisesRegex(RuntimeError, "响应无法解析"):
+                openai_auth.probe_registration_state(session, "user@example.com")
 
     def test_probe_registration_state_passwordless_login_reuses_challenge(self):
         session = _ProtocolSession()
@@ -822,60 +811,16 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         self.assertEqual(state["kind"], "existing")
         self.assertFalse(state["otp_delivery_required"])
 
-
-    def test_probe_registration_state_posts_email_once_and_classifies_response(self):
-        session = _ProtocolSession()
-        response = _Response(payload={
-            "page": {"type": "email_otp_verification", "payload": {"email_verification_mode": "passwordless_signup"}},
-            "continue_url": "/email-verification",
-        })
-        with patch.object(openai_auth, "request_sentinel_token", return_value={"token": "proof"}), \
-                patch.object(openai_auth, "build_sentinel_header", return_value=("sentinel", None)), \
-                patch.object(session, "post", return_value=response) as post:
-            state = openai_auth.probe_registration_state(
-                session, "user@example.com",
-                referer="https://auth.openai.com/",
-                screen_hint="signup",
-            )
-
-        self.assertEqual(state["kind"], "new_passwordless")
-        self.assertFalse(state["otp_delivery_required"])
-        post.assert_called_once()
-        args, kwargs = post.call_args
-        self.assertEqual(args[0], "https://auth.openai.com/api/accounts/authorize/continue")
-        self.assertEqual(json.loads(kwargs["data"]), {
-            "username": {"kind": "email", "value": "user@example.com"},
-            "screen_hint": "signup",
-        })
-        self.assertEqual(kwargs["headers"]["referer"], "https://auth.openai.com/")
-        self.assertEqual(kwargs["headers"]["openai-sentinel-token"], "sentinel")
-
-    def test_signup_probe_http_errors_preserve_response(self):
-        for status, headers in ((403, {"cf-mitigated": "challenge"}), (502, {})):
-            with self.subTest(status=status):
-                session = _ProtocolSession()
-                response = Response()
-                response.status_code = status
-                response.headers.update(headers)
-                with patch.object(openai_auth, "request_sentinel_token", return_value={"token": "proof"}), \
-                        patch.object(openai_auth, "build_sentinel_header", return_value=("sentinel", None)), \
-                        patch.object(session, "post", return_value=response):
-                    with self.assertRaises(HTTPError) as caught:
-                        openai_auth.probe_registration_state(session, "user@example.com")
-
-                self.assertIs(caught.exception.response, response)
-
-    def test_signup_probe_rejects_redirect_before_parsing(self):
-        session = _ProtocolSession()
-        response = _Response(status_code=302)
-        with patch.object(openai_auth, "request_sentinel_token", return_value={"token": "proof"}), \
-                patch.object(openai_auth, "build_sentinel_header", return_value=("sentinel", None)), \
-                patch.object(session, "post", return_value=response), \
-                patch.object(response, "json") as parse:
-            with self.assertRaisesRegex(RuntimeError, "HTTP 302"):
-                openai_auth.probe_registration_state(session, "user@example.com")
-
-        parse.assert_not_called()
+    def test_reauth_probe_rejects_non_success_before_parsing(self):
+        for status in (302, 403, 502):
+            session = _ProtocolSession()
+            response = _Response(status_code=status)
+            with self.subTest(status=status), patch.object(
+                openai_auth, "request_sentinel_token", return_value=self._solved_response(session, "authorize_continue"),
+            ), patch.object(session, "post", return_value=response), patch.object(response, "json") as parse:
+                with self.assertRaisesRegex(RuntimeError, f"HTTP {status}"):
+                    openai_auth.probe_registration_state(session, "user@example.test")
+                parse.assert_not_called()
 
     def test_registration_state_create_account_generic_is_new_password(self):
         session = self._state_session("https://auth.openai.com/create-account")
@@ -901,6 +846,13 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         state = openai_auth.get_registration_state(session, session.registration_authorize_state["landing_url"], intent="signup")
         self.assertEqual(state["kind"], "new_password")
         self.assertEqual(state["step"], "password")
+
+    def test_next_page_in_query_or_fragment_is_not_a_landing(self):
+        url = "https://auth.openai.com/unknown?next=/log-in/password#/create-account"
+        state = openai_auth.get_registration_state(self._state_session(url), url)
+        self.assertEqual(state["kind"], "unknown")
+        self.assertEqual(state["classification_source"], "unclassified_landing")
+
     def test_registration_state_ignores_passive_page_for_unknown_landing(self):
         session = self._state_session(
             "https://auth.openai.com/unclassified",
@@ -908,6 +860,7 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         )
         state = openai_auth.get_registration_state(session, session.registration_authorize_state["landing_url"], intent="signup")
         self.assertEqual(state["kind"], "unknown")
+        self.assertEqual(state["classification_source"], "unclassified_landing")
 
     def test_verify_login_password_success(self):
         session = _ProtocolSession()
@@ -925,36 +878,66 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         self.assertEqual(headers["origin"], "https://auth.openai.com")
         self.assertEqual(result["continue_url"], "/api/accounts/email-otp/send")
 
-    def test_verify_login_password_explicit_rejection(self):
-        class Session(_ProtocolSession):
-            def post(self, url, *, headers, data=None, allow_redirects=False):
-                return _Response(
-                    status_code=401,
-                    payload={"error": {"code": "invalid_password"}},
-                    text='{"error":{"code":"invalid_password"}}',
-                )
+    def test_verify_login_password_non_200_preserves_response_without_consuming_next_step(self):
+        statuses = (201, 204, 301, 302, 303, 307, 308, 400, 401, 403, 409, 422, 429, 500, 502, 503, 599)
+        for status in statuses:
+            for challenge in (False, True):
+                with self.subTest(status=status, challenge=challenge):
+                    response = Response()
+                    response.status_code = status
+                    response.url = "https://auth.openai.com/api/accounts/password/verify"
+                    response.headers.update({"Location": "/email-verification", "Content-Type": "application/json"})
+                    if challenge:
+                        response.headers["cf-mitigated"] = "challenge"
+                    response._content = json.dumps({
+                        "error": {"code": "incorrect_password"},
+                        "page": {"type": "email_otp_verification"},
+                        "continue_url": "/api/accounts/email-otp/send?auth_page=failed-page",
+                    }).encode()
+                    session = _ProtocolSession()
+                    session.auth_page = "entry-page"
+                    with patch.object(session, "post", return_value=response) as post, \
+                            patch.object(openai_auth, "request_sentinel_token", return_value={}), \
+                            patch.object(openai_auth, "build_sentinel_header", return_value=("hdr", None)), \
+                            self.assertRaises(HTTPError) as caught:
+                        openai_auth.verify_login_password(session, "pw")
+                    self.assertIs(caught.exception.response, response)
+                    self.assertEqual(caught.exception.response.status_code, status)
+                    self.assertEqual(caught.exception.response.headers.get("cf-mitigated"),
+                                     "challenge" if challenge else None)
+                    self.assertEqual(session.auth_page, "entry-page")
+                    post.assert_called_once()
+                    self.assertFalse(post.call_args.kwargs["allow_redirects"])
 
-        session = Session()
-        with patch.object(openai_auth, "request_sentinel_token", return_value={}), \
-             patch.object(openai_auth, "build_sentinel_header", return_value=("hdr", None)):
-            with self.assertRaises(openai_auth.PasswordRejectedError) as ctx:
-                openai_auth.verify_login_password(session, "pw")
-        self.assertEqual(ctx.exception.result, {"error": {"code": "invalid_password"}})
+    def test_verify_login_password_invalid_200_json_fails_without_state_update(self):
+        response = Response()
+        response.status_code = 200
+        response._content = b"not-json"
+        session = _ProtocolSession()
+        session.auth_page = "entry-page"
+        with patch.object(session, "post", return_value=response), \
+                patch.object(openai_auth, "request_sentinel_token", return_value={}), \
+                patch.object(openai_auth, "build_sentinel_header", return_value=("hdr", None)), \
+                self.assertRaises(ValueError):
+            openai_auth.verify_login_password(session, "pw")
+        self.assertEqual(session.auth_page, "entry-page")
 
-    def test_verify_login_password_429_is_not_rejection(self):
-        class Session(_ProtocolSession):
-            def post(self, url, *, headers, data=None, allow_redirects=False):
-                return _Response(status_code=429, payload={}, text="rate limited")
+    def test_verify_login_password_200_uses_auth_state_not_success_flag(self):
+        response = Response()
+        response.status_code = 200
+        response._content = json.dumps({
+            "success": False, "page": {"type": "email_otp_verification"},
+            "continue_url": "/email-verification?auth_page=next-page",
+        }).encode()
+        session = _ProtocolSession()
+        with patch.object(session, "post", return_value=response), \
+                patch.object(openai_auth, "request_sentinel_token", return_value={}), \
+                patch.object(openai_auth, "build_sentinel_header", return_value=("hdr", None)):
+            result = openai_auth.verify_login_password(session, "pw")
+        self.assertEqual(openai_auth.get_auth_step(result), "otp")
+        self.assertEqual(session.auth_page, "next-page")
 
-        session = Session()
-        with patch.object(openai_auth, "request_sentinel_token", return_value={}), \
-             patch.object(openai_auth, "build_sentinel_header", return_value=("hdr", None)):
-            with self.assertRaises(RuntimeError) as ctx:
-                openai_auth.verify_login_password(session, "pw")
-        self.assertNotIsInstance(ctx.exception, openai_auth.PasswordRejectedError)
-
-
-    def test_verify_login_password_dead_account_codes_are_not_password_rejections(self):
+    def test_verify_login_password_preserves_dead_account_codes(self):
         class Session(_ProtocolSession):
             def post(self, url, *, headers, data=None, allow_redirects=False):
                 return _Response(
@@ -971,7 +954,7 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
                     with self.assertRaises(openai_auth.AccountUnusableError) as ctx:
                         openai_auth.verify_login_password(session, "pw")
                 self.assertEqual(ctx.exception.error_code, code)
-                self.assertNotIsInstance(ctx.exception, openai_auth.PasswordRejectedError)
+
     def test_register_user_registration_disallowed_raises(self):
         class Session(_ProtocolSession):
             def post(self, url, *, headers, data=None, allow_redirects=False):
@@ -1610,6 +1593,86 @@ class OpenAIRegistrationFlowTests(unittest.TestCase):
         self.assertEqual(self._probe_registration_navigation_id(session), "document-1")
         session.reset_circuit_breaker.assert_not_called()
         self.assertFalse(hasattr(session, "registration_authorize_state"))
+
+    def test_standalone_device_binding_reaches_sentinel_and_preserves_mismatch_rejection(self):
+        class Session(_ProtocolSession):
+            auth_cookie_header = BrowserSession.auth_cookie_header
+
+            def __init__(self):
+                super().__init__()
+                self.browser_profile = browser_config.build_browser_environment()
+                self.oai_session_id = "fixture-session"
+                self.datadog_origin = "rum"
+                self.datadog_trace_id = "123"
+                self.datadog_parent_id = "456"
+                self.session = SimpleNamespace(cookies=SimpleNamespace(jar=RequestsCookieJar()))
+
+        for conflict in (False, True):
+            with self.subTest(later_auth_cookie_conflict=conflict):
+                session = Session()
+                jar = session.session.cookies.jar
+                jar.set("oai-did", "cookie-device", domain=".chatgpt.com", path="/")
+                jar.set("oai-did", "cookie-device", domain="auth.openai.com", path="/")
+                session.get = Mock(return_value=_Response(payload={"csrfToken": "formal-csrf"}))
+                session.post = Mock(return_value=_Response(payload={"url": "https://auth.openai.com/oauth/authorize"}))
+                account_export._trigger_reauth_with_retry(
+                    session, "fixture@example.test", bind_device_from_csrf=True,
+                )
+                signin = session.post.call_args
+                self.assertEqual(parse_qs(urlparse(signin.args[0]).query)["ext-oai-did"], ["cookie-device"])
+                self.assertEqual(parse_qs(signin.kwargs["data"])["csrfToken"], ["formal-csrf"])
+                session.get.assert_called_once()
+                session.post.assert_called_once()
+                del session.get
+                del session.post
+                if conflict:
+                    jar.set("oai-did", "rotated-auth-device", domain="auth.openai.com", path="/")
+                before = [(c.name, c.value, c.domain, c.path) for c in jar]
+                cookie_device = "rotated-auth-device" if conflict else "cookie-device"
+                lines = [
+                    json.dumps({"type": "requirements_result", "flow": "password_verify", "p": "proof"}) + "\n",
+                    json.dumps({
+                        "type": "solve_result", "flow": "password_verify",
+                        "token": {"p": "proof", "c": "challenge", "id": cookie_device, "flow": "password_verify"},
+                        "diagnostics": {
+                            "cookie_device_id_present": True, "cookie_device_id_matches_input": not conflict,
+                            "projected_cookie_device_id_present": True, "token_id_matches_projected_cookie": True,
+                        },
+                    }) + "\n",
+                ]
+                proc = Mock(stdin=Mock(closed=False), stdout=iter(lines), stderr=iter(()))
+                proc.poll.return_value = None
+                proc.wait.return_value = 0
+                with patch.object(sentinel_runner.subprocess, "Popen", return_value=proc) as spawn, \
+                        patch.object(sentinel_runner, "_ensure_runner_environment"), \
+                        patch.object(openai_auth, "SentinelSDK", wraps=sentinel_runner.SentinelSDK) as sdk:
+                    if conflict:
+                        with self.assertRaises(sentinel_runner.SentinelSDKError) as caught:
+                            openai_auth.verify_login_password(session, "fixture-password")
+                        self.assertEqual((caught.exception.category, caught.exception.stage),
+                                         ("token_context_mismatch", "solve"))
+                        self.assertIs(caught.exception.diagnostics["id_match"], False)
+                        self.assertIs(caught.exception.diagnostics["token_id_matches_projected_cookie"], True)
+                    else:
+                        openai_auth.verify_login_password(session, "fixture-password")
+                sdk.assert_called_once()
+                self.assertEqual(sdk.call_args.kwargs["device_id"], "cookie-device")
+                cookie_input = dict(part.strip().split("=", 1) for part in sdk.call_args.kwargs["cookie"].split(";")
+                                    if "=" in part)
+                self.assertEqual(cookie_input["oai-did"], cookie_device)
+                sentinel_posts = [post for post in session.posts if post[0].endswith("/sentinel/req")]
+                business_posts = [post for post in session.posts if not post[0].endswith("/sentinel/req")]
+                self.assertEqual(len(sentinel_posts), 1)
+                body = json.loads(sentinel_posts[0][2])
+                self.assertEqual((body["id"], body["flow"]), ("cookie-device", "password_verify"))
+                self.assertEqual(len(business_posts), 0 if conflict else 1)
+                if not conflict:
+                    token = json.loads(business_posts[0][1]["openai-sentinel-token"])
+                    self.assertEqual((token["id"], token["flow"]), ("cookie-device", "password_verify"))
+                self.assertEqual(session.device_id, "cookie-device")
+                self.assertEqual([(c.name, c.value, c.domain, c.path) for c in jar], before)
+                spawn.assert_called_once()
+                proc.terminate.assert_called_once()
 
     def test_verify_login_password_and_totp_include_high_entropy_orthogonally(self):
         class Session(_ProtocolSession):
@@ -2413,7 +2476,7 @@ class ClientAuthSessionDumpAndAuthPageTests(unittest.TestCase):
 
         with patch.object(openai_auth, "request_sentinel_token", side_effect=lambda s, flow, **_kw: self._sentinel(flow)), \
              patch.object(openai_auth, "build_sentinel_header", return_value=("sent-hdr", None)):
-            openai_auth.probe_registration_state(session, "user@example.com", include_high_entropy=True)
+            openai_auth.probe_registration_state(session, "user@example.com")
             self.assertEqual(session.auth_page, "ap-probe")
 
             openai_auth.send_email_otp(session, include_high_entropy=True)

@@ -6,9 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
+from requests.cookies import RequestsCookieJar
 from requests.structures import CaseInsensitiveDict
 
-from core.openai.account import account_export
+from core.openai.account import account_export, totp_enrollment
 from core.openai.auth import chatgpt_bootstrap
 from core.openai.codex import codex_oauth
 from core.openai.commerce import chatgpt_plan
@@ -224,41 +225,111 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
                     self.assertFalse(_HIGH_ENTROPY.intersection(post_headers))
                     self.assertNotIn("sec-fetch-user", post_headers)
 
+    def test_direct_passwordless_otp_keeps_trace_exclusion_and_auth_context(self):
+        from core.openai.auth import openai_auth
+        from core.openai.auth.auth_flow import AuthActions, AuthContext, AuthEntry, AuthPurpose, run_auth_flow
+        from core.openai.register.registration_flow import _prepare_registration_login_otp
+
+        for password, methods in (("", ["password", "email_otp"]), ("saved-password", ["email_otp"])):
+            with self.subTest(password_available=bool(password)):
+                session = _session()
+                session.auth_page = "entry-auth-page"
+                session.post.return_value = _response({
+                    "page": {"type": "email_otp_verification"},
+                    "continue_url": "https://auth.openai.com/email-verification?auth_page=otp-auth-page",
+                })
+                callback = "https://chatgpt.com/api/auth/callback/openai?code=fixture"
+                state = {
+                    "kind": "existing", "step": "otp",
+                    "classification_source": "client_auth_session_dump",
+                    "login_methods": methods, "passwordless_email_otp_send_pending": True,
+                    "page": {"type": "email_otp_verification"},
+                }
+                validate = Mock(return_value={"continue_url": callback})
+                finalize = Mock(return_value=({"accessToken": "fresh-token"}, "fresh-token"))
+                with patch.object(openai_auth, "request_sentinel_token", return_value={"token": "fixture"}), \
+                     patch.object(openai_auth, "build_sentinel_header", return_value=("validated-main", "unused-so")), \
+                     patch.object(openai_auth, "verify_login_password") as verify:
+                    def verify_otp(ctx):
+                        current_state, after_ts = _prepare_registration_login_otp(session, ctx.state, 1.0)
+                        ctx.callback_referer = "https://auth.openai.com/email-verification"
+                        return validate(current_state, after_ts, None)
+
+                    result = run_auth_flow(
+                        AuthContext(session, "fixture@example.test", AuthPurpose.REGISTRATION,
+                                    AuthEntry.REGISTRATION, state=state, password=password),
+                        AuthActions(otp=verify_otp, finalize=lambda ctx: finalize(
+                            openai_auth.get_auth_continue_url(ctx.state), ctx.callback_referer,
+                        )[0]),
+                    )
+                self.assertEqual(result.access_token, "fresh-token")
+                verify.assert_not_called()
+                session.post.assert_called_once()
+                self.assertEqual(session.post.call_args.args[0],
+                                 "https://auth.openai.com/api/accounts/passwordless/send-otp")
+                headers = CaseInsensitiveDict(session.post.call_args.kwargs["headers"])
+                self.assertEqual(headers["accept"], "*/*")
+                self.assertEqual(headers["origin"], "https://auth.openai.com")
+                self.assertEqual(headers["referer"], "https://auth.openai.com/")
+                self.assertEqual(headers["priority"], "u=1, i")
+                self.assertEqual(headers["openai-auth-page"], "entry-auth-page")
+                self.assertEqual(headers["x-openai-document-navigation-id"], "synthetic-document")
+                self.assertTrue(headers["x-access-flow-invocation-id"])
+                self.assertEqual(headers["openai-sentinel-token"], "validated-main")
+                self.assertTrue(_HIGH_ENTROPY.issubset(headers))
+                self.assertFalse(session.post.call_args.kwargs["allow_redirects"])
+                for omitted in ("content-type", "traceparent", "tracestate", "openai-sentinel-so-token"):
+                    self.assertNotIn(omitted, headers)
+                self.assertFalse(any(key.startswith("x-datadog-") for key in headers))
+                self.assertEqual(session.auth_page, "otp-auth-page")
+                self.assertEqual(validate.call_args.args[0]["page"]["type"], "email_otp_verification")
+                finalize.assert_called_once_with(callback, "https://auth.openai.com/email-verification")
+
     def test_reauth_preserves_standard_csrf_signin_and_token_source(self):
-        session = _session()
-        session.get.return_value = _response({"csrfToken": "fresh-csrf"})
-        session.post.return_value = _response({"url": "https://auth.openai.com/oauth/authorize?state=test"})
+        for bind_device in (False, True):
+            with self.subTest(bind_device=bind_device):
+                session = _session()
+                jar = RequestsCookieJar()
+                jar.set("oai-did", "cookie-device", domain=".chatgpt.com", path="/")
+                session.session = SimpleNamespace(cookies=SimpleNamespace(jar=jar))
+                session.get.return_value = _response({"csrfToken": "fresh-csrf"})
+                session.post.return_value = _response({"url": "https://auth.openai.com/oauth/authorize?state=test"})
 
-        result = account_export._trigger_reauth(session, "test+tag@example.test")
+                result = account_export._trigger_reauth_with_retry(
+                    session, "test+tag@example.test", bind_device_from_csrf=bind_device,
+                )
 
-        self.assertEqual(result, "https://auth.openai.com/oauth/authorize?state=test")
-        self.assertEqual(session.get.call_args.args, ("https://chatgpt.com/api/auth/csrf",))
-        csrf_headers = CaseInsensitiveDict(session.get.call_args.kwargs["headers"])
-        signin_headers = CaseInsensitiveDict(session.post.call_args.kwargs["headers"])
-        for headers in (csrf_headers, signin_headers):
-            self.assertEqual(headers["referer"], "https://chatgpt.com/")
-            self.assertEqual(headers["priority"], "u=1, i")
-            self.assertEqual(headers["accept"], "*/*")
-            self.assertEqual(headers["sec-fetch-site"], "same-origin")
-            self.assertEqual(headers["sec-fetch-mode"], "cors")
-            self.assertEqual(headers["sec-fetch-dest"], "empty")
-            self.assertFalse(_HIGH_ENTROPY.intersection(headers))
-            for field in ("cache-control", "pragma", "authorization", "oai-device-id", "traceparent"):
-                self.assertNotIn(field, headers)
-        self.assertEqual(csrf_headers["content-type"], "application/json")
-        self.assertNotIn("origin", csrf_headers)
-        self.assertEqual(signin_headers["content-type"], "application/x-www-form-urlencoded")
-        self.assertEqual(signin_headers["origin"], "https://chatgpt.com")
-        signin_url = urlparse(session.post.call_args.args[0])
-        self.assertEqual(signin_url.path, "/api/auth/signin/openai")
-        self.assertEqual(parse_qs(signin_url.query), {
-            "connection": ["password"], "login_hint": ["test+tag@example.test"],
-            "reauth": ["password"], "max_age": ["0"], "ext-oai-did": [session.device_id],
-        })
-        self.assertEqual(parse_qs(session.post.call_args.kwargs["data"]), {
-            "callbackUrl": ["https://chatgpt.com/?action=enable&factor=totp"],
-            "csrfToken": ["fresh-csrf"], "json": ["true"],
-        })
+                self.assertEqual(result, "https://auth.openai.com/oauth/authorize?state=test")
+                session.get.assert_called_once()
+                session.post.assert_called_once()
+                self.assertEqual(session.get.call_args.args, ("https://chatgpt.com/api/auth/csrf",))
+                csrf_headers = CaseInsensitiveDict(session.get.call_args.kwargs["headers"])
+                signin_headers = CaseInsensitiveDict(session.post.call_args.kwargs["headers"])
+                for headers in (csrf_headers, signin_headers):
+                    self.assertEqual(headers["referer"], "https://chatgpt.com/")
+                    self.assertEqual(headers["priority"], "u=1, i")
+                    self.assertEqual(headers["accept"], "*/*")
+                    self.assertEqual(headers["sec-fetch-site"], "same-origin")
+                    self.assertEqual(headers["sec-fetch-mode"], "cors")
+                    self.assertEqual(headers["sec-fetch-dest"], "empty")
+                    self.assertFalse(_HIGH_ENTROPY.intersection(headers))
+                    for field in ("cache-control", "pragma", "authorization", "oai-device-id", "traceparent"):
+                        self.assertNotIn(field, headers)
+                self.assertEqual(csrf_headers["content-type"], "application/json")
+                self.assertNotIn("origin", csrf_headers)
+                self.assertEqual(signin_headers["content-type"], "application/x-www-form-urlencoded")
+                self.assertEqual(signin_headers["origin"], "https://chatgpt.com")
+                signin_url = urlparse(session.post.call_args.args[0])
+                self.assertEqual(signin_url.path, "/api/auth/signin/openai")
+                self.assertEqual(parse_qs(signin_url.query), {
+                    "connection": ["password"], "login_hint": ["test+tag@example.test"],
+                    "reauth": ["password"], "max_age": ["0"],
+                    "ext-oai-did": ["cookie-device" if bind_device else "synthetic-device"],
+                })
+                self.assertEqual(parse_qs(session.post.call_args.kwargs["data"]), {
+                    "callbackUrl": ["https://chatgpt.com/?action=enable&factor=totp"],
+                    "csrfToken": ["fresh-csrf"], "json": ["true"],
+                })
 
     def test_reauth_otp_retains_standard_auth_headers_and_validated_credentials(self):
         for so_header in (None, "validated-so"):
@@ -282,10 +353,10 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
         session = _session()
         session.post.side_effect = [_response({"secret": "synthetic-secret", "session_id": "enrollment"}),
                                     _response({})]
-        secret, enrollment = account_export._enroll_totp(session, "synthetic-token")
-        with patch.object(account_export.pyotp, "TOTP") as totp:
+        secret, enrollment = totp_enrollment._enroll_totp(session, "synthetic-token")
+        with patch.object(totp_enrollment.pyotp, "TOTP") as totp:
             totp.return_value.now.return_value = "012345"
-            self.assertTrue(account_export._activate_totp(session, "synthetic-token", secret, enrollment))
+            self.assertTrue(totp_enrollment._activate_totp(session, "synthetic-token", secret, enrollment))
         self.assertEqual([call.args[0] for call in session.post.call_args_list], [
             "https://chatgpt.com/backend-api/accounts/mfa/enroll",
             "https://chatgpt.com/backend-api/accounts/mfa/user/activate_enrollment",
@@ -324,7 +395,8 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
         ]
         fast_session.get.return_value = _response({"mfa_enabled": True})
         with patch.object(account_export, "human_delay"), \
-                patch.object(account_export.pyotp, "TOTP") as totp:
+                patch.object(totp_enrollment, "human_delay"), \
+                patch.object(totp_enrollment.pyotp, "TOTP") as totp:
             totp.return_value.now.return_value = "123456"
             secret = account_export.setup_2fa_inline(
                 fast_session, "fast-token", include_high_entropy=True,
@@ -360,7 +432,8 @@ class AccountExportHeaderConsumerTests(unittest.TestCase):
             _response({"success": True}),
         ]
         with patch.object(account_export, "human_delay"), \
-                patch.object(account_export.pyotp, "TOTP") as totp:
+                patch.object(totp_enrollment, "human_delay"), \
+                patch.object(totp_enrollment.pyotp, "TOTP") as totp:
             totp.return_value.now.return_value = "654321"
             secret = account_export.setup_2fa(
                 standalone_session,
@@ -492,7 +565,7 @@ class BootstrapCommerceHeaderConsumerTests(unittest.TestCase):
         self.assertNotIn("openai-auth-page", plan_headers)
 
         session.post.return_value = _response({"secret": "SECRET", "session_id": "session-1"})
-        account_export._enroll_totp(session, "synthetic-token")
+        totp_enrollment._enroll_totp(session, "synthetic-token")
         enroll_headers = CaseInsensitiveDict(session.post.call_args.kwargs["headers"])
         self.assertNotIn("openai-auth-page", enroll_headers)
 

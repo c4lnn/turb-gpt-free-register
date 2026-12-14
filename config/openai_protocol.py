@@ -71,7 +71,7 @@ OPENAI_CSRF_403_RETRY_BASE_DELAY = 5.0
 WREQ_TRANSIENT_RETRY_MAX_ATTEMPTS = 2
 WREQ_TRANSIENT_RETRY_BASE_DELAY = 1.5
 
-# 整轮重试：确认设密请求未发出时，符合条件的网络失败可用同一邮箱重新开始一轮。
+# 整轮重试：设密提交前，符合条件的网络失败与正常导航后的未知落点共用同一邮箱和轮次预算。
 # 总轮数含首轮；第 N 轮失败后等待 base*N。设为 1 即关闭整轮重试。
 OPENAI_REGISTRATION_ROUND_MAX_ATTEMPTS = 3
 OPENAI_REGISTRATION_ROUND_RETRY_DELAY = 5.0

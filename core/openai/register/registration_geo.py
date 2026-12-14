@@ -28,6 +28,7 @@ CATEGORY_GEO_SERVICE = "geo_service"        # 地域服务不可达/非成功状
 CATEGORY_GEO_PARSE = "geo_parse"            # 地域响应解析失败
 CATEGORY_GEO_INCOMPLETE = "geo_incomplete"  # 地域信息不完整（缺国家/时区/未知国家）
 CATEGORY_GEO_MISMATCH = "geo_mismatch"      # 出口与画像不一致
+CATEGORY_REGISTRATION_COUNTRY = "registration_country_mismatch"
 
 # ---- 失败阶段（进入任务结果 stage 字段）----
 STAGE_DETECT = "detect"          # 地域证据采集
@@ -452,12 +453,12 @@ def classify_geo_exception(exc: Exception) -> tuple[str, str]:
     return CATEGORY_GEO_SERVICE, f"网络异常({type(exc).__name__})"
 
 
-def validate_session_geo(session, trace: dict | None = None) -> None:
+def validate_session_geo(session, trace: dict | None = None, *, target_country: str | None = None) -> None:
     """用会话当前 trace 确认实际国家；不读取 GeoIP 服务或历史缓存。
 
     首次通过时冻结画像，后续只复核出口是否变化并保留冻结画像。
     """
-    if not session.server_device_id:
+    if not session.server_device_id and target_country is None:
         return
     trace = trace or {}
     country = session.normalize_country_code(trace.get("loc"))
@@ -469,12 +470,20 @@ def validate_session_geo(session, trace: dict | None = None) -> None:
     if not is_known_country(country):
         raise RegistrationGeoError("地域信息不完整：出口国家缺失或不受支持",
                                    CATEGORY_GEO_INCOMPLETE, STAGE_VALIDATE)
+    if target_country is not None and country != target_country:
+        raise RegistrationGeoError(
+            f"注册出口国家不符：目标 {target_country}，实测 {country}",
+            CATEGORY_REGISTRATION_COUNTRY, STAGE_VALIDATE,
+        )
     session.exit_geo_observation_scope = "latest_trace"
     observed = {"ip": ip, "country": country, "sources": ["trace"]}
     if session.geo_frozen:
         _revalidate_session_geo(session, observed)
         return
-    profile_country, supplied, source = _profile_selection(session, country)
+    if target_country is not None:
+        profile_country, supplied, source = country, {}, "registration"
+    else:
+        profile_country, supplied, source = _profile_selection(session, country)
     locale = build_registration_locale(profile_country, supplied.get("timezone_iana", ""))
     _validate_explicit_profile(supplied, locale)
     frozen = {**observed, **locale, "profile_country": profile_country, "locale_source": source}
@@ -556,7 +565,8 @@ def _revalidate_session_geo(session, observed: dict) -> None:
 
 __all__ = [
     "CATEGORY_GEO_INCOMPLETE", "CATEGORY_GEO_MISMATCH", "CATEGORY_GEO_PARSE",
-    "CATEGORY_GEO_SERVICE", "CATEGORY_PROXY", "COUNTRY_DEFAULT_TIMEZONE", "COUNTRY_TIMEZONES",
+    "CATEGORY_GEO_SERVICE", "CATEGORY_PROXY", "CATEGORY_REGISTRATION_COUNTRY",
+    "COUNTRY_DEFAULT_TIMEZONE", "COUNTRY_TIMEZONES",
     "RegistrationGeoError", "STAGE_DETECT", "STAGE_FREEZE", "STAGE_REVALIDATE", "STAGE_VALIDATE",
     "build_registration_locale", "canonical_iana", "classify_geo_exception", "is_known_country",
     "resolve_timezone", "timezone_display_name", "timezone_offset_for", "validate_session_geo",

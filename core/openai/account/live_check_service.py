@@ -6,9 +6,9 @@ import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from pathlib import Path
 
 from core.infra import db
+from core.infra.job_context import StopRequested
 from core.openai.account.account_liveness import check_account_liveness, log_path
 from core.openai.commerce.chatgpt_plan import resolve_plan_check_route
 from core.openai.commerce.chatgpt_plan import check_account_plan
@@ -65,7 +65,39 @@ def _run_live_check(*, account_id: int, email: str, proxy: str | None, trigger: 
             f"proxy_mode={route.get('proxy_mode')} proxy_used={route.get('proxy_used') or '-'} "
             f"fallback_reason={route.get('proxy_fallback_reason') or '-'}"
         )
-        result = check_account_liveness(email, proxy=selected_proxy, clear_log=False)
+        def consume_authenticated(result, session):
+            # 生产方持有会话直到 hook 返回：先保存新 AT，再在同一开放会话查套餐一次。
+            db.update_account_liveness(account_id, result)
+            try:
+                from core.openai.commerce.plan_check_service import _wait_for_rate_slot
+                _wait_for_rate_slot()
+                plan_result = check_account_plan(
+                    result.get("access_token") or "", session=session, timezone_offset_min="-",
+                )
+            except StopRequested:
+                raise
+            except Exception as exc:
+                plan_result = {
+                    "ok": False,
+                    "checked_at": datetime.now().isoformat(timespec="seconds"),
+                    "error": f"{type(exc).__name__}: {str(exc)[:180]}",
+                }
+            result["plan_check"] = plan_result
+            db.update_account_plan_check(acc_id=account_id, result=plan_result)
+            _append_log(
+                email,
+                "[查活] 自动查套餐完成："
+                f"status={'success' if plan_result.get('ok') else 'failed'} "
+                f"http_status={plan_result.get('http_status') or '-'} "
+                f"plan={plan_result.get('current_plan_type') or '-'} "
+                f"error={str(plan_result.get('error') or '-')[:180]}"
+            )
+            return result
+
+        result = check_account_liveness(
+            email, proxy=selected_proxy, clear_log=False, email_source=email_source,
+            on_authenticated=consume_authenticated,
+        )
         # 早期 providers/csrf 403 通常是该出口被 CF 拦截，不代表账号死亡。
         # pool 模式禁止绕过代理池；其他既有代理路径继续保留 403 直连兜底。
         err_text = str(result.get("error") or "")
@@ -78,32 +110,12 @@ def _run_live_check(*, account_id: int, email: str, proxy: str | None, trigger: 
             and bool(route.get("allow_direct_fallback"))
         ):
             _append_log(email, "[查活] 代理出口收到 403，尝试直连兜底一次")
-            result = check_account_liveness(email, proxy="", clear_log=False)
-        browser_session = result.get("_browser_session") if result.get("ok") else None
-        db.update_account_liveness(account_id, result)
-        if result.get("ok") and browser_session is not None:
-            try:
-                plan_result = check_account_plan(
-                    result.get("access_token") or "",
-                    session=browser_session,
-                    timezone_offset_min="-",
-                )
-            except Exception as exc:
-                plan_result = {
-                    "ok": False,
-                    "checked_at": datetime.now().isoformat(timespec="seconds"),
-                    "error": f"{type(exc).__name__}: {str(exc)[:180]}",
-                }
-            db.update_account_plan_check(acc_id=account_id, result=plan_result)
-            result["plan_check"] = plan_result
-            _append_log(
-                email,
-                "[查活] 自动查套餐完成："
-                f"status={'success' if plan_result.get('ok') else 'failed'} "
-                f"http_status={plan_result.get('http_status') or '-'} "
-                f"plan={plan_result.get('current_plan_type') or '-'} "
-                f"error={str(plan_result.get('error') or '-')[:180]}"
+            result = check_account_liveness(
+                email, proxy="", clear_log=False, email_source=email_source,
+                on_authenticated=consume_authenticated,
             )
+        if not result.get("ok"):
+            db.update_account_liveness(account_id, result)
         if result.get("ok"):
             _append_log(email, "[查活] 完成：账号正常，已刷新最新 AT/accessToken")
         elif result.get("status") == "deactivated":
@@ -111,6 +123,8 @@ def _run_live_check(*, account_id: int, email: str, proxy: str | None, trigger: 
         else:
             _append_log(email, f"[查活] 完成：失败 {result.get('error') or ''}")
         return result
+    except StopRequested:
+        raise
     except Exception as exc:
         result = {
             "ok": False,
@@ -129,12 +143,6 @@ def _run_live_check(*, account_id: int, email: str, proxy: str | None, trigger: 
             pass
         return result
     finally:
-        try:
-            browser_session = locals().get("browser_session")
-            if browser_session is not None:
-                browser_session.session.close()
-        except Exception:
-            logger.debug("[查活] 关闭复用 BrowserSession 失败", exc_info=True)
         with _LOCK:
             _RUNNING.discard(int(account_id))
         _QUEUE_SLOTS.release()

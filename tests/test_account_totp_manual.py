@@ -3,17 +3,22 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pyotp
+from requests import Response
+from requests.exceptions import Timeout
 
 from core.infra import db
+from core.infra.job_context import StopRequested
 from core.infra.sqlite_store import SQLiteRuntimeStore
-from core.openai.account import twofa_service
+from core.openai.account import account_export, totp_enrollment, twofa_service
+from core.openai.auth.sentinel_runner import SentinelSDKError
 from core.openai.codex import codex_oauth
 from webui.app import create_app
 
@@ -422,6 +427,162 @@ class AccountTotpQueueFailureTests(_TotpStoreFixtureMixin, unittest.TestCase):
                 self._assert_released()
         self.assertTrue(db.set_account_totp_secret_manual(1, VALID_SECRET_B, mode="add")["updated"])
 
+    def test_worker_failure_diagnostics_are_safe_and_do_not_schedule_retries(self):
+        sentinel = "fixture-private-marker"
+        context_diagnostics = {
+            f"{field}_{check}": field != "id" or check != "match"
+            for field in ("c", "id", "flow") for check in ("present", "type_match", "match")
+        }
+        context_diagnostics.update({
+            "input_device_id_changed": True, "input_flow_changed": False,
+            "input_cookie_changed": False, "input_profile_changed": False,
+            "cookie_device_id_present": True, "cookie_device_id_matches_input": False,
+            "projected_cookie_device_id_present": True, "token_id_matches_projected_cookie": True,
+        })
+        mismatch = SentinelSDKError(sentinel, "token_context_mismatch", "solve", diagnostics={
+            **context_diagnostics, "raw_token": sentinel,
+        })
+        # 即使异常属性被其他调用方污染，也不能将原始值带入任务错误或日志。
+        mismatch.diagnostics["raw_token"] = sentinel
+        mismatch.diagnostics["input_flow_changed"] = sentinel
+        for status, failure, stage, category, retryable in (
+            (403, None, "mfa_initial", "forbidden", False), (429, None, "mfa_initial", "rate_limit", True),
+            (503, None, "mfa_initial", "server", True), (None, Timeout(sentinel), "mfa_initial", "transport", True),
+            (401, SentinelSDKError(sentinel, "sdk_exec_failed", "requirements"), "reauth", "sdk", False),
+            (401, SentinelSDKError(sentinel, sentinel, sentinel), "reauth", "sdk", False),
+            (401, mismatch, "reauth", "sdk", False),
+            (200, Timeout(sentinel), "enroll", "write_unknown", False),
+            (200, None, "enroll", "write_unknown", False),
+        ):
+            response = Response()
+            response.status_code = status
+            response._content = b'{"mfa_enabled":false}' if status == 200 else sentinel.encode()
+            session = Mock(device_id=sentinel)
+            session.get_chatgpt_headers.return_value = {}
+            session.get.side_effect = [response if status is not None else failure]
+            session.post.side_effect = [failure or response]
+            with self.subTest(status=status, category=category), \
+                    patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, None, "test")), \
+                    patch.object(twofa_service, "BrowserSession", return_value=session), \
+                    patch.object(account_export, "run_auth_flow", side_effect=failure) as auth, \
+                    patch.object(twofa_service, "close_browser_session", side_effect=OSError(sentinel)) as close, \
+                    self.assertLogs("core.openai.account", level="INFO") as logged:
+                result = self._enqueue()["future"].result(timeout=5)
+                self.assertEqual(result["error_stage"], stage)
+                self.assertEqual(result["failure_category"], category)
+                self.assertEqual(result["error_code"], f"{stage}_{category}")
+                self.assertIs(result["retryable"], retryable)
+                if status == 401:
+                    self.assertEqual(result["exception_type"], "SentinelSDKError")
+                    self.assertEqual(result["sdk_stage"], "unknown" if failure.stage == sentinel else failure.stage)
+                    self.assertEqual(result["sdk_category"], "unknown" if failure.category == sentinel else failure.category)
+                    if failure is mismatch:
+                        for key, value in context_diagnostics.items():
+                            if key != "input_flow_changed":
+                                self.assertIs(result[f"sdk_{key}"], value)
+                                self.assertIn(f"sdk_{key}={value}", result["error"])
+                        self.assertNotIn("sdk_input_flow_changed", result)
+                        self.assertNotIn("sdk_raw_token", result)
+                if status == 401 or isinstance(failure, Timeout):
+                    self.assertNotIn("http_status", result)
+                else:
+                    self.assertEqual(result["http_status"], status)
+                summary = db.get_account(1)["totp_setup_error"]
+                self.assertEqual(summary, result["error"])
+                task_log = twofa_service.log_path(self.email).read_text(encoding="utf-8")
+                self.assertIn("[INFO] [2FA] 使用现有 AT 初查 MFA 状态", task_log)
+                self.assertIn(f"[ERROR] [2FA] {summary}", task_log)
+                self.assertEqual(task_log.count(summary), 1)
+                if status == 401:
+                    self.assertIn("MFA 初查收到 HTTP 401", task_log)
+                if status == 200:
+                    self.assertIn("[INFO] [2FA] 注册 TOTP", task_log)
+                output = str(result) + task_log + str(logged.output)
+                for private in (sentinel, self.email, VALID_SECRET_A):
+                    self.assertNotIn(private, output)
+                session.get.assert_called_once()
+                self.assertEqual(session.post.call_count, int(status == 200))
+                self.assertEqual(auth.call_count, int(status == 401))
+                close.assert_called_once_with(session)
+                self._assert_released()
+
+    def test_device_context_failure_preserves_credentials_and_safe_diagnostics(self):
+        private = "fixture-private-device-cookie"
+        for reason in ("cookie_unavailable", "identity_changed", private):
+            with self.subTest(reason=reason):
+                failure = account_export.TwofaDeviceContextError("cookie_unavailable")
+                failure.reason = reason
+                failure.args = (private,)
+                failure.raw_cookie = private
+                failure.device_id = private
+                response = Response()
+                response.status_code = 401
+                response._content = private.encode()
+                session = Mock(device_id=private)
+                session.get_chatgpt_headers.return_value = {}
+                session.get.return_value = response
+                relay = Mock()
+                with patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, relay, "test")), \
+                        patch.object(twofa_service, "BrowserSession", return_value=session), \
+                        patch.object(account_export, "run_auth_flow", side_effect=failure) as auth, \
+                        patch.object(db, "update_account_access_token", wraps=db.update_account_access_token) as persist_at, \
+                        patch.object(twofa_service, "close_browser_session") as close, \
+                        self.assertLogs("core.openai.account", level="INFO") as logged:
+                    result = self._enqueue()["future"].result(timeout=5)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["error_stage"], "reauth")
+                self.assertEqual(result["failure_category"], "device_context")
+                self.assertEqual(result["error_code"], "reauth_device_context")
+                self.assertIs(result["retryable"], False)
+                self.assertEqual(result["exception_type"], "TwofaDeviceContextError")
+                if reason == private:
+                    self.assertNotIn("device_context_reason", result)
+                else:
+                    self.assertEqual(result["device_context_reason"], reason)
+                    self.assertIn(f"device_context_reason={reason}", result["error"])
+                self.assertNotIn("http_status", result)
+                self.assertNotIn("sdk_stage", result)
+                self.assertNotIn("sdk_category", result)
+                summary = db.get_account(1)["totp_setup_error"]
+                self.assertEqual(summary, result["error"])
+                task_log = twofa_service.log_path(self.email).read_text(encoding="utf-8")
+                self.assertIn(f"[ERROR] [2FA] {summary}", task_log)
+                self.assertEqual(task_log.count(summary), 1)
+                for sensitive in (private, self.email, VALID_SECRET_A):
+                    self.assertNotIn(sensitive, str(result) + task_log + str(logged.output))
+                persist_at.assert_not_called()
+                self.assertEqual(db.get_account(1)["access_token"], "at-1")
+                auth.assert_called_once()
+                session.get.assert_called_once()
+                session.post.assert_not_called()
+                close.assert_called_once_with(session)
+                relay.close.assert_called_once_with()
+                self._assert_released()
+
+    def test_binding_failure_keeps_the_reauthenticated_access_token(self):
+        initial, recheck, refused = Response(), Response(), Response()
+        initial.status_code, initial._content = 401, b"fixture"
+        recheck.status_code, recheck._content = 200, b'{"mfa_enabled":false}'
+        refused.status_code, refused._content = 403, b"fixture"
+        session = Mock()
+        session.get_chatgpt_headers.return_value = {}
+        session.get.side_effect = [initial, recheck]
+        session.post.return_value = refused
+        with patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, None, "test")), \
+                patch.object(twofa_service, "BrowserSession", return_value=session), \
+                patch.object(account_export, "run_auth_flow", return_value=SimpleNamespace(access_token="fresh-at")) as auth, \
+                patch.object(totp_enrollment, "human_delay"), \
+                patch.object(twofa_service, "close_browser_session") as close:
+            result = self._enqueue()["future"].result(timeout=5)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error_stage"], "enroll")
+        self.assertEqual(db.get_account(1)["access_token"], "fresh-at")
+        auth.assert_called_once()
+        self.assertEqual(session.get.call_count, 2)
+        session.post.assert_called_once()
+        close.assert_called_once_with(session)
+        self._assert_released()
+
     def test_worker_start_failure_releases_claim(self):
         with patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, None, "test")), \
              patch.object(twofa_service, "BrowserSession", side_effect=OSError(VALID_SECRET_A)):
@@ -430,6 +591,107 @@ class AccountTotpQueueFailureTests(_TotpStoreFixtureMixin, unittest.TestCase):
             self.assertFalse(queued["future"].result(timeout=5)["ok"])
         self._assert_released()
         self.assertNotIn(VALID_SECRET_A, twofa_service.log_path(self.email).read_text(encoding="utf-8"))
+
+    def test_expired_worker_claim_does_not_overwrite_manual_result_and_closes_once(self):
+        session = SimpleNamespace(proxy=None, device_id="device", fingerprint_summary_text=lambda: "test")
+        relay = Mock()
+
+        def expire_and_replace(_session, _email, **kwargs):
+            self.assertNotIn("on_pending_secret", kwargs)
+            db.recover_interrupted_totp_setups()
+            db.set_account_totp_secret_manual(1, VALID_SECRET_B, mode="add")
+            return VALID_SECRET_A
+
+        with patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, relay, "test")), \
+                patch.object(twofa_service, "BrowserSession", return_value=session), \
+                patch.object(twofa_service, "setup_2fa", side_effect=expire_and_replace), \
+                patch.object(twofa_service, "close_browser_session", side_effect=OSError("fixture cleanup failure")) as close:
+            queued = self._enqueue()
+            result = queued["future"].result(timeout=5)
+        self.assertFalse(result["ok"])
+        self.assertEqual(db.get_account_credentials(self.email)["totp_secret"], VALID_SECRET_B)
+        self.assertEqual(db.get_account(1)["totp_setup_status"], "success")
+        close.assert_called_once_with(session)
+        relay.close.assert_called_once_with()
+        self.assertEqual(twofa_service.queue_settings()["outstanding"], self.outstanding)
+
+    def test_expired_device_failure_does_not_overwrite_manual_credentials(self):
+        session = SimpleNamespace(proxy=None, device_id="device", fingerprint_summary_text=lambda: "test")
+        relay = Mock()
+
+        def fail_after_replacement(_session, _email, **kwargs):
+            db.recover_interrupted_totp_setups()
+            db.set_account_totp_secret_manual(1, VALID_SECRET_B, mode="add")
+            raise account_export.TwofaDeviceContextError("identity_changed")
+
+        with patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, relay, "test")), \
+                patch.object(twofa_service, "BrowserSession", return_value=session), \
+                patch.object(twofa_service, "setup_2fa", side_effect=fail_after_replacement), \
+                patch.object(twofa_service, "close_browser_session") as close:
+            result = self._enqueue()["future"].result(timeout=5)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error_code"], "reauth_device_context")
+        credentials = db.get_account_credentials(self.email)
+        self.assertEqual(credentials["totp_secret"], VALID_SECRET_B)
+        self.assertEqual(db.get_account(1)["access_token"], "at-1")
+        self.assertEqual(db.get_account(1)["totp_setup_status"], "success")
+        close.assert_called_once_with(session)
+        relay.close.assert_called_once_with()
+        self.assertEqual(twofa_service.queue_settings()["outstanding"], self.outstanding)
+
+    def test_progress_log_excludes_other_threads_and_session_details(self):
+        def progress(*args, **kwargs):
+            other = threading.Thread(target=account_export.logger.warning, args=("[2FA] 其他任务",),
+                                     name=threading.current_thread().name)
+            other.start()
+            other.join()
+            account_export.logger.info("[Session] %s", VALID_SECRET_B)
+            account_export.logger.warning("[2FA] 当前任务临时失败，稍后重试")
+            return VALID_SECRET_A
+
+        with patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, None, "test")), \
+                patch.object(twofa_service, "BrowserSession"), \
+                patch.object(twofa_service, "setup_2fa", side_effect=progress), \
+                self.assertLogs("core.openai.account", level="INFO"):
+            result = self._enqueue()["future"].result(timeout=5)
+        self.assertTrue(result["ok"])
+        log = twofa_service.log_path(self.email).read_text(encoding="utf-8")
+        self.assertIn("[WARNING] [2FA] 当前任务临时失败，稍后重试", log)
+        self.assertIn("[INFO] [2FA] 设置完成", log)
+        self.assertNotIn("其他任务", log)
+        self.assertNotIn(VALID_SECRET_B, log)
+
+    def test_worker_cleanup_failure_does_not_replace_success(self):
+        session = SimpleNamespace(proxy=None, device_id="device", fingerprint_summary_text=lambda: "test")
+        relay = Mock()
+        relay.close.side_effect = OSError("fixture relay cleanup failure")
+        with patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, relay, "test")), \
+                patch.object(twofa_service, "BrowserSession", return_value=session), \
+                patch.object(twofa_service, "setup_2fa", return_value=VALID_SECRET_A), \
+                patch.object(twofa_service, "close_browser_session", side_effect=OSError("fixture cleanup failure")) as close:
+            queued = self._enqueue()
+            result = queued["future"].result(timeout=5)
+        self.assertTrue(result["ok"])
+        self.assertEqual(db.get_account_credentials(self.email)["totp_secret"], VALID_SECRET_A)
+        close.assert_called_once_with(session)
+        relay.close.assert_called_once_with()
+        self.assertEqual(twofa_service.queue_settings()["outstanding"], self.outstanding)
+
+    def test_worker_stop_propagates_and_releases_session_once(self):
+        session = SimpleNamespace(proxy=None, device_id="device", fingerprint_summary_text=lambda: "test")
+        stop = StopRequested("fixture-stop")
+        with patch.object(twofa_service, "_resolve_twofa_proxy", return_value=(None, None, "test")), \
+                patch.object(twofa_service, "BrowserSession", return_value=session), \
+                patch.object(twofa_service, "setup_2fa", side_effect=stop), \
+                patch.object(twofa_service, "close_browser_session", side_effect=OSError("cleanup")) as close:
+            queued = self._enqueue()
+            with self.assertRaises(StopRequested) as caught:
+                queued["future"].result(timeout=5)
+        self.assertIs(caught.exception, stop)
+        self.assertEqual(db.get_account(1)["totp_setup_status"], "failed")
+        self.assertIn("[WARNING] [2FA] 设置已停止", twofa_service.log_path(self.email).read_text(encoding="utf-8"))
+        close.assert_called_once_with(session)
+        self.assertEqual(twofa_service.queue_settings()["outstanding"], self.outstanding)
 
     def test_failed_worker_commit_preserves_existing_pending_secret(self):
         session = SimpleNamespace(proxy=None, device_id="device", fingerprint_summary_text=lambda: "test")

@@ -129,6 +129,59 @@ def _cookie(raw, value="server-device", domain="chatgpt.com"):
 
 
 class RegistrationPreflightTests(unittest.TestCase):
+    def test_registration_country_uses_own_default_locale_despite_manual_profile(self):
+        expected = {
+            "US": ("en-US", "America/New_York"),
+            "JP": ("ja-JP", "Asia/Tokyo"),
+            "BR": ("pt-BR", "America/Sao_Paulo"),
+            "VN": ("vi-VN", "Asia/Ho_Chi_Minh"),
+        }
+        for country, (language, timezone) in expected.items():
+            with self.subTest(country=country), _session(
+                _cookie, trace=lambda _, code=country: _Response(text=f"loc={code}\nip=203.0.113.7\n"),
+                profile={"locale_profile": "jp"},
+            ) as (session, transports), patch.multiple(
+                browser_cfg, AUTO_BROWSER_LOCALE_FROM_IP=False, BROWSER_LOCALE_PROFILE="jp",
+            ):
+                registration_preflight(session, target_country=country)
+                self.assertEqual(session.browser_profile["navigator_language"], language)
+                self.assertEqual(session.browser_profile["timezone_iana"], timezone)
+                self.assertEqual(session.browser_profile["profile_country"], country)
+                self.assertEqual(session.browser_profile["locale_source"], "registration")
+                self.assertEqual(transports[0].warmup_calls, 1)
+                self.assertEqual(session.device_id, "server-device")
+
+    def test_registration_country_mismatch_is_distinct_from_invalid_observation(self):
+        for trace, category in (
+            ("loc=DE\nip=203.0.113.7\n", "registration_country_mismatch"),
+            ("loc=XX\nip=203.0.113.7\n", "geo_incomplete"),
+            ("loc=BR\nip=not-an-ip\n", "geo_incomplete"),
+            ("ip=203.0.113.7\n", "geo_incomplete"),
+            ("not a trace", "geo_parse"),
+        ):
+            with self.subTest(trace=trace), _session(
+                _cookie, trace=lambda _, value=trace: _Response(text=value),
+            ) as (session, transports):
+                with self.assertRaises(RegistrationGeoError) as raised:
+                    registration_preflight(session, target_country="BR")
+                self.assertEqual(raised.exception.category, category)
+                self.assertEqual(transports[0].warmup_calls, 0)
+                self.assertFalse(session.geo_frozen)
+                self.assertNotIn("203.0.113.7", str(raised.exception))
+                if category == "registration_country_mismatch":
+                    self.assertIn("BR", str(raised.exception))
+                    self.assertIn("DE", str(raised.exception))
+
+    def test_registration_warmup_retries_do_not_repeat_country_observation(self):
+        def warmup(raw):
+            return _cookie(raw) if len(transports) == 3 else _Response(status=403)
+
+        with _session(warmup, trace=lambda _: _Response(text="loc=BR\nip=203.0.113.7\n")) as (session, transports):
+            registration_preflight(session, target_country="BR")
+            self.assertEqual([raw.trace_calls for raw in transports], [1, 0, 0])
+            self.assertEqual([raw.warmup_calls for raw in transports], [1, 1, 1])
+            self.assertEqual(session.device_id, "server-device")
+
     def test_initialize_device_without_geo_trace_or_formal_handshake(self):
         with _session(_cookie) as (session, transports):
             raw = transports[0]

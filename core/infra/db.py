@@ -10,6 +10,7 @@
     - 注册成功的邮箱.json     注册成功账号完整状态
 """
 import base64
+from copy import deepcopy
 import binascii
 import hashlib
 import logging
@@ -349,7 +350,9 @@ def _transition_pool_row(
         row["used_at"] = row.get("used_at") or now
     if destination == "registering":
         row["registration_started_at"] = row.get("registration_started_at") or now
-        row["registration_job_id"] = int(job_id) if job_id is not None else row.get("registration_job_id")
+        # 无任务 ID 的直接领取不能沿用上一位占用者的 ID。
+        if current != "registering" or job_id is not None:
+            row["registration_job_id"] = int(job_id) if job_id is not None else None
         row["registration_completed_at"] = None
     elif destination in TERMINAL_EMAIL_POOL_STATUSES:
         if job_id is not None:
@@ -366,16 +369,95 @@ def _pool_rows_for_email_locked(email: str) -> tuple[str | None, list[dict] | No
     if not target:
         return None, None, None
     pools = (
-        ("outlook_emails", _load_outlook(), _find_by_email),
-        ("generic_api_emails", _load_generic_api_emails(), _find_by_email),
-        ("domain_emails", _load_domain_pool(), _find_domain_email),
-        ("icloud_emails", _load_icloud_emails(), _find_by_email),
+        ("outlook_emails", _load_outlook, _find_by_email),
+        ("generic_api_emails", _load_generic_api_emails, _find_by_email),
+        ("domain_emails", _load_domain_pool, _find_domain_email),
+        ("icloud_emails", _load_icloud_emails, _find_by_email),
     )
-    for kind, rows, finder in pools:
+    for kind, loader, finder in pools:
+        rows = loader()
         row = finder(rows, target)
         if row is not None:
             return kind, rows, row
     return None, None, None
+
+
+def _registration_email_fact(kind: str, row: dict, active_ids: set[str],
+                             complete_emails: set[str], complete_ids: set[str]) -> dict:
+    email = str(row.get("email") or "").strip().casefold()
+    state = canonical_status(row.get("status"), missing="disabled", unknown="disabled")
+    return {
+        "email": email, "pool_kind": kind, "pool_id": row.get("id"), "status": state,
+        "registration_job_id": row.get("registration_job_id"),
+        "complete_account": email in complete_emails or str(row.get("registered_account_id")) in complete_ids,
+        "occupied": state == "registering" or str(row.get("registration_job_id")) in active_ids,
+    }
+
+
+def get_registration_email_snapshot(emails: list[str]) -> dict[str, dict]:
+    """按候选地址批量读取重试所需事实，不返回密码、Token 或收信 URL。"""
+    targets = {str(email or "").strip().casefold() for email in emails} - {""}
+    if not targets:
+        return {}
+    with _LOCK:
+        active_ids = {
+            str(job.get("id")) for job in _load_jobs()
+            if job.get("status") in {"pending", "running", "stopping"}
+            and job.get("job_type", "registration") == "registration"
+        }
+        accounts = _load_accounts()
+        complete_emails = {str(row.get("email") or "").casefold() for row in accounts if is_complete_account(row)}
+        complete_ids = {str(row.get("id")) for row in accounts if is_complete_account(row)}
+        snapshot = {}
+        for kind, loader in (
+            ("outlook_emails", _load_outlook), ("generic_api_emails", _load_generic_api_emails),
+            ("domain_emails", _load_domain_pool), ("icloud_emails", _load_icloud_emails),
+        ):
+            for row in loader():
+                email = str(row.get("email") or "").strip().casefold()
+                if email not in targets or email in snapshot:
+                    continue
+                snapshot[email] = _registration_email_fact(kind, row, active_ids, complete_emails, complete_ids)
+        return snapshot
+
+
+def get_registration_email_claim(email: str, *, job_id: int | None = None) -> dict | None:
+    """返回池归属的安全事实；指定任务时只接受仍由该任务持有的未建档占用。"""
+    claim = get_registration_email_snapshot([email]).get(str(email or "").strip().casefold())
+    if job_id is not None and (not claim or claim["status"] != "registering"
+                               or str(claim["registration_job_id"]) != str(job_id)
+                               or claim["complete_account"]):
+        return None
+    return claim
+
+
+def registration_retry_reason(job: dict, claim: dict | None) -> str | None:
+    """注册分支的统一资格规则；claim 必须来自权威池或批量安全快照。"""
+    if job.get("job_type", "registration") != "registration" or job.get("status") != "failed":
+        return "仅失败的注册任务可重试原邮箱注册"
+    if job.get("failure_category") not in {"network", "unknown"}:
+        return "失败类别不支持重试原邮箱注册"
+    registration = job.get("registration") or {}
+    if registration.get("account_kind") == "existing" and not registration.get("authenticated"):
+        return "已有账号登录未完成，请检查凭据与验证因子后重新发起该账号登录"
+    email = str(job.get("email") or "").strip().casefold()
+    if not email or not claim:
+        return "原邮箱不存在于持久化邮箱池，不能重试注册"
+    acquisition = job.get("email_acquisition")
+    if acquisition is not None:
+        if (not isinstance(acquisition, dict) or str(acquisition.get("email") or "").casefold() != email
+                or acquisition.get("pool_kind") != claim["pool_kind"]
+                or acquisition.get("pool_id") != claim["pool_id"]):
+            return "缺少可核实的原邮箱领取记录"
+    elif str(claim.get("registration_job_id")) != str(job.get("id")):
+        return "缺少可核实的原邮箱领取记录"
+    if claim["complete_account"]:
+        return "原邮箱已有完整账号，不能重新注册"
+    if claim["occupied"]:
+        return "原邮箱已被活动任务占用"
+    if claim["status"] not in {"available", "failed"}:
+        return f"原邮箱状态为 {claim['status']}，不能重试注册"
+    return None
 
 
 def _save_pool_rows(kind: str, rows: list[dict]) -> None:
@@ -394,6 +476,7 @@ def settle_failed_registration_email(
     *,
     reusable: bool,
     note: str | None = None,
+    require_owner: bool = False,
 ) -> bool:
     """注册失败后一次性决定邮箱的去向：回池（available）或标 failed。
 
@@ -401,8 +484,8 @@ def settle_failed_registration_email(
     ``reusable=False`` 表示账号类或未知类失败，与引入失败分类之前一致地标 ``failed``。
     四个持久化邮箱池共用本函数，按邮箱定位所属池后分派到对应的保存函数。
 
-    只处理状态仍为 ``registering`` 的池行。上一轮已回池的邮箱、被人工改过状态的邮箱
-    都返回 False，不会被改成 ``failed``。
+    只处理仍为 ``registering`` 的池行。注册流程设置 require_owner，在同一把锁内
+    核对当前任务归属；直接调用仅能结算没有绑定后台任务的占用。
 
     返回是否完成了迁移。
     """
@@ -412,6 +495,8 @@ def settle_failed_registration_email(
     with _LOCK:
         kind, rows, row = _pool_rows_for_email_locked(target_email)
         if kind is None or rows is None or row is None:
+            return False
+        if require_owner and str(row.get("registration_job_id")) != str(_current_registration_job_id()):
             return False
         if is_complete_account(_pool_account_locked(target_email, row)):
             return False
@@ -446,7 +531,7 @@ def settle_failed_registration_email(
         return True
 
 
-def release_stopped_registration_email(email: str, *, job_id: int) -> bool | None:
+def release_stopped_registration_email(email: str, *, job_id: int | None) -> bool | None:
     """主动停止只回收本任务占用且尚未建档的池行。无持久化池行时返回 None。"""
     with _LOCK:
         kind, rows, row = _pool_rows_for_email_locked(email)
@@ -460,57 +545,6 @@ def release_stopped_registration_email(email: str, *, job_id: int) -> bool | Non
         row["registration_job_id"] = None
         row["registration_started_at"] = None
         row["registration_completed_at"] = None
-        _save_pool_rows(kind, rows)
-        return True
-
-
-def claim_specific_email(email: str, *, job_id: int) -> bool:
-    """重试任务复用原邮箱：把指定的池行领取为 ``registering``，归属 ``job_id``。
-
-    只接受两种状态：``available`` 直接领取；``failed`` 先按重试恢复再领取。``used``（已注册成账号）
-    和 ``disabled``（被人工停用）不复用，重试任务改领新邮箱。池行对应已有完整账号时同样不复用：
-    ``restore_email_pool_entry`` 是人工/导入边界，不查账号，自动重试必须自己挡住。恢复与领取在
-    同一把锁内完成，期间其它任务领不走这个邮箱。
-
-    返回是否领取成功。
-    """
-    target = str(email or "").strip().casefold()
-    if not target:
-        return False
-    with _LOCK:
-        kind, rows, row = _pool_rows_for_email_locked(target)
-        if kind is None or rows is None or row is None:
-            return False
-        if is_complete_account(_pool_account_locked(target, row)):
-            return False
-        current = canonical_status(row.get("status"), missing="disabled", unknown="disabled")
-        if current == "failed":
-            if _active_registration_conflict_locked(kind, row):
-                return False
-            try:
-                restore_email_pool_entry(
-                    target,
-                    source="retry",
-                    reason="任务重试复用原邮箱",
-                    actor=f"retry-job-{int(job_id)}",
-                    expected_status="failed",
-                )
-            except EmailPoolLifecycleError:
-                return False
-            # restore 改的是它自己加载并保存的那份行数据（重新计数、恢复痕迹等）。上面读到的 row 是
-            # 恢复之前的旧字典，沿用它在下一次保存时会把那些字段全部覆盖回去；旧状态 failed 也过不了
-            # can_transition。所以恢复之后在同一把锁内重新读取，让后面的迁移落在已恢复的数据上。
-            kind, rows, row = _pool_rows_for_email_locked(target)
-            if kind is None or rows is None or row is None:
-                return False
-            current = canonical_status(row.get("status"), missing="disabled", unknown="disabled")
-        elif current != "available":
-            return False
-        if current != "available":
-            return False
-        if not _transition_pool_row(row, "registering", job_id=int(job_id)):
-            return False
-        row["note"] = None
         _save_pool_rows(kind, rows)
         return True
 
@@ -598,7 +632,7 @@ def restore_email_pool_entry(
         row["deleted_at"] = None
         # 人工恢复或显式重新导入后重新计数。本函数改的是它自己重新加载并保存的那份池行；调用方若在
         # 返回后继续用 restore 之前读到的旧字典再保存，必须把上面这些字段逐一同步过去，否则会被旧值
-        # 覆盖回去。新增的调用方优先在同一把锁内重新读取池行再继续（见 claim_specific_email）。
+        # 覆盖回去。需要继续修改的调用方必须在同一把锁内重新读取池行再保存。
         row["network_release_count"] = 0
         row["note"] = reason_text[:500]
         _save_pool_rows(kind, rows)
@@ -3641,6 +3675,7 @@ def _new_job_row(
         "retry_action": retry_action,
         "email_source": email_source,
         "email": email,
+        "email_acquisition": None,
         "status": "pending",
         "error_message": None,
         "log_file": log_file,
@@ -3689,21 +3724,44 @@ def create_retry_job(
         source = next((r for r in rows if int(r.get("id") or 0) == int(source_job_id)), None)
         if source is None:
             raise LookupError("任务不存在")
-        if source.get("status") not in ("failed", "stopped", "cancelled"):
-            raise ValueError(f"当前状态不支持重试：{source.get('status')}")
-
         root_id = int(source.get("root_job_id") or source.get("id"))
         active_states = {"pending", "running", "stopping"}
-        active = next((
-            r for r in rows
-            if int(r.get("id") or 0) != int(source_job_id)
-            and int(r.get("root_job_id") or 0) == root_id
-            and r.get("status") in active_states
-        ), None)
-        if active is not None:
-            if active.get("job_type", "registration") != job_type:
-                raise ValueError(f"已有其他类型重试任务 #{active.get('id')} 在排队或运行中")
-            return dict(active), False
+        active = [r for r in rows
+                  if int(r.get("id") or 0) != int(source_job_id)
+                  and int(r.get("root_job_id") or r.get("id") or 0) == root_id
+                  and r.get("status") in active_states]
+        same_type = next((r for r in active if r.get("job_type", "registration") == job_type), None)
+        if same_type is not None:
+            return dict(same_type), False
+        if active:
+            raise ValueError(f"已有其他类型重试任务 #{active[0].get('id')} 在排队或运行中")
+
+        if source.get("status") not in ("failed", "stopped", "cancelled", "partial_success"):
+            raise ValueError(f"当前状态不支持重试：{source.get('status')}")
+        if any(int(r.get("id") or 0) != int(source_job_id)
+               and int(r.get("root_job_id") or 0) == root_id and r.get("status") == "success"
+               for r in rows):
+            raise ValueError("后续重试任务已成功")
+
+        pool_kind, pool_rows, pool_row = None, None, None
+        original_pool_rows = None
+        if job_type == "registration":
+            email = str(source.get("email") or "").strip()
+            pool_kind, pool_rows, pool_row = _pool_rows_for_email_locked(email)
+            accounts = _load_accounts()
+            complete_ids = {str(a.get("id")) for a in accounts if is_complete_account(a)}
+            complete_emails = {str(a.get("email") or "").strip().casefold() for a in accounts if is_complete_account(a)}
+            active_ids = {str(r.get("id")) for r in rows if r.get("status") in active_states
+                          and r.get("job_type", "registration") == "registration"}
+            claim = (_registration_email_fact(pool_kind, pool_row, active_ids, complete_emails, complete_ids)
+                     if pool_row is not None else None)
+            reason = registration_retry_reason(source, claim)
+            if reason:
+                raise ValueError(reason)
+            if str(source.get("account_id")) in complete_ids:
+                raise ValueError("任务已有完整账号，不能重新注册")
+            original_pool_rows = deepcopy(pool_rows)
+            account_id = None
 
         attempts = [
             int(r.get("retry_attempt") or 0)
@@ -3721,8 +3779,36 @@ def create_retry_job(
             email=email,
             account_id=account_id,
         )
+        original_jobs = list(rows)
+        if pool_row is not None:
+            if canonical_status(pool_row.get("status")) == "failed":
+                _transition_pool_row(pool_row, "available", force=True, change_source="retry",
+                                     change_reason="任务重试复用原邮箱", reactivated_from="failed")
+                pool_row["manual_reactivated_by"] = f"retry-job-{row['id']}"
+                pool_row["network_release_count"] = 0
+                pool_row["registration_started_at"] = None
+                pool_row["deleted_at"] = None
+            _transition_pool_row(pool_row, "registering", job_id=row["id"])
+            pool_row["note"] = None
+            row["email_acquisition"] = {
+                "email": email.casefold(), "pool_kind": pool_kind, "pool_id": pool_row.get("id"),
+            }
         rows.append(row)
-        _save_jobs(rows)
+        try:
+            if pool_row is not None:
+                _save_pool_rows(pool_kind, pool_rows)
+            _save_jobs(rows)
+        except Exception:
+            # 保存可能先落盘后报告异常；两份原始快照都尝试恢复，不能留下空子任务或改掉原计数。
+            for restore in (
+                lambda: _save_jobs(original_jobs),
+                lambda: _save_pool_rows(pool_kind, original_pool_rows) if pool_row is not None else None,
+            ):
+                try:
+                    restore()
+                except Exception:
+                    logger.exception("重试提交失败后的存储恢复失败")
+            raise
         return dict(row), True
 
 
@@ -3740,6 +3826,7 @@ def update_job(
     network_traffic: dict | None = None,
     registration: dict | None = None,
     failure_category: str | None = None,
+    email_acquisition: dict | None = None,
 ) -> None:
     with _LOCK:
         rows = _load_jobs()
@@ -3771,6 +3858,11 @@ def update_job(
             row["registration"] = merged
         if failure_category is not None:
             row["failure_category"] = failure_category
+        if email_acquisition is not None:
+            row["email_acquisition"] = {
+                key: email_acquisition[key] for key in ("email", "pool_kind", "pool_id", "source")
+                if key in email_acquisition
+            }
         _save_jobs(rows)
 
 

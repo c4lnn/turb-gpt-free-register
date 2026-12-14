@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Activity, FileText, ListX, RefreshCw, RotateCcw, Square, Trash2 } from 'lucide-react'
+import { Activity, FileText, ListX, OctagonX, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
 import { ConfirmAction } from '@/components/app/confirm-action'
 import { StatusBadge } from '@/components/app/status-badge'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
@@ -24,6 +24,7 @@ type Job = {
   retryable?: boolean
   retry_action?: string
   retry_label?: string
+  retry_reason?: string
   manual_otp_required?: boolean
   error_message?: string
   error_stage?: string
@@ -65,9 +66,16 @@ export default function RegisterPage() {
   const [manualCodes, setManualCodes] = useState<Record<number, string>>({})
   const [otpPending, setOtpPending] = useState<number | null>(null)
   const jobsRequestInFlight = useRef(false)
+  const jobsRefreshQueued = useRef(false)
+  const retryInFlight = useRef(false)
+  const [retryPending, setRetryPending] = useState(false)
+  const [actionError, setActionError] = useState('')
 
   const refreshJobs = useCallback(async (targetPage = page) => {
-    if (jobsRequestInFlight.current) return
+    if (jobsRequestInFlight.current) {
+      jobsRefreshQueued.current = true
+      return
+    }
     jobsRequestInFlight.current = true
     setLoading(true)
     try {
@@ -82,6 +90,10 @@ export default function RegisterPage() {
     } finally {
       jobsRequestInFlight.current = false
       setLoading(false)
+      if (jobsRefreshQueued.current) {
+        jobsRefreshQueued.current = false
+        window.setTimeout(() => void refreshJobs(targetPage), 0)
+      }
     }
   }, [page])
 
@@ -170,22 +182,41 @@ export default function RegisterPage() {
   }
 
   async function retryJob(job: Job) {
+    if (retryInFlight.current) return
+    retryInFlight.current = true
+    setRetryPending(true)
+    setActionError('')
     try {
-      const result = await api<{ message?: string; action?: string }>(`/api/jobs/${job.id}/retry`, post({ workers: Number(workers) }))
-      toast.add({ title: result.message || (job.retry_action === 'codex' ? '已提交 Codex 补跑' : '已提交完整注册重试'), type: 'success' })
-      await refreshJobs()
+      const result = await api<{ message?: string; action?: string }>(`/api/jobs/${job.id}/retry`, post({ workers: Number(workers), retry_action: job.retry_action }))
+      toast.add({ title: result.message || ((result.action || job.retry_action) === 'codex' ? '已提交 Codex 补跑' : '已提交原邮箱注册重试'), type: 'success' })
     } catch (error) {
+      setActionError(errorText(error))
       toast.add({ title: errorText(error), type: 'error' })
+    } finally {
+      await refreshJobs()
+      retryInFlight.current = false
+      setRetryPending(false)
     }
   }
 
   async function bulkAction(action: 'retry' | 'delete') {
+    if (retryInFlight.current) return
+    retryInFlight.current = true
+    setRetryPending(true)
+    setActionError('')
     try {
       const result = await api<{ skipped?: Array<{ reason?: string }>; deleted_count?: number; retried_count?: number }>(
         action === 'retry' ? '/api/jobs/retry-bulk' : '/api/jobs/delete-bulk',
-        post({ job_ids: selected, workers: Number(workers) }),
+        post({
+          job_ids: selected,
+          workers: Number(workers),
+          ...(action === 'retry' ? { retry_actions: Object.fromEntries(jobs
+            .filter((job) => selected.includes(job.id) && ['registration', 'codex'].includes(job.retry_action || ''))
+            .map((job) => [String(job.id), job.retry_action])) } : {}),
+        }),
       )
       const skipped = result.skipped?.length ?? 0
+      if (skipped) setActionError(result.skipped?.map((item) => item.reason || '该任务当前不可操作').join('；') || '')
       toast.add({
         title: action === 'retry'
           ? `已提交重试${skipped ? `，跳过 ${skipped} 项` : ''}`
@@ -193,9 +224,13 @@ export default function RegisterPage() {
         type: skipped ? 'warning' : 'success',
       })
       setSelected([])
-      await refreshJobs()
     } catch (error) {
+      setActionError(errorText(error))
       toast.add({ title: errorText(error), type: 'error' })
+    } finally {
+      await refreshJobs()
+      retryInFlight.current = false
+      setRetryPending(false)
     }
   }
 
@@ -217,6 +252,7 @@ export default function RegisterPage() {
     <div className="flex flex-col gap-4">
       {pageError && <Alert variant="destructive"><AlertTitle>任务数据暂不可用</AlertTitle><AlertDescription>{pageError}</AlertDescription></Alert>}
       {notice && <Alert><AlertTitle>任务提交结果</AlertTitle><AlertDescription>{notice}</AlertDescription></Alert>}
+      {actionError && <Alert variant="destructive"><AlertTitle>任务操作未完成</AlertTitle><AlertDescription className="whitespace-pre-wrap break-all">{actionError}</AlertDescription></Alert>}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2 text-base"><Activity className="size-4" aria-hidden="true" />创建注册任务</CardTitle>
@@ -256,7 +292,7 @@ export default function RegisterPage() {
         <CardContent className="flex flex-col gap-4">
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" size="sm" onClick={() => void refreshJobs()} disabled={loading}><RefreshCw data-icon="inline-start" aria-hidden="true" />刷新</Button>
-            <ConfirmAction title="重试所选任务？" description="每项由服务端判断重跑完整注册或仅补跑 Codex；不支持的任务会跳过。" confirmLabel="重试所选" onConfirm={() => void bulkAction('retry')} disabled={selected.length === 0}><RotateCcw data-icon="inline-start" aria-hidden="true" />重试所选 ({selected.length})</ConfirmAction>
+            <ConfirmAction title="重试所选任务？" description="注册重试仅使用各任务的原邮箱，不另领邮箱；已有完整账号仅按服务端资格补跑 Codex。原邮箱不可用或不符合资格的任务会跳过。" confirmLabel="重试所选" onConfirm={() => void bulkAction('retry')} disabled={selected.length === 0 || retryPending}><RotateCcw data-icon="inline-start" aria-hidden="true" />重试所选 ({selected.length})</ConfirmAction>
             <ConfirmAction title="删除所选任务记录？" description="任务记录和对应日志将被删除；运行中的任务会被跳过。" confirmLabel="删除所选" onConfirm={() => void bulkAction('delete')} disabled={selected.length === 0}><Trash2 data-icon="inline-start" aria-hidden="true" />删除所选 ({selected.length})</ConfirmAction>
           </div>
           <p className="text-sm text-muted-foreground sm:hidden">可左右滑动表格，查看全部任务列。</p>
@@ -274,13 +310,13 @@ export default function RegisterPage() {
                     <TableCell className="max-w-48 truncate">{job.email || '等待分配'}</TableCell>
                     <TableCell><StatusBadge status={job.display_status ?? job.status} /></TableCell>
                     <TableCell className="whitespace-nowrap text-xs text-muted-foreground">{job.started_at || '—'}</TableCell>
-                    <TableCell className="max-w-64 truncate text-xs text-muted-foreground" title={job.error_message}>{job.error_message || job.error_stage || '—'}</TableCell>
-                    <TableCell><div className="flex justify-end gap-1">
+                    <TableCell className="min-w-48 max-w-64 whitespace-normal break-all text-xs text-muted-foreground">{job.error_message || job.retry_reason || job.error_stage || '—'}</TableCell>
+                    <TableCell className="min-w-64"><div className="flex items-center justify-end gap-2">
                       {job.status === 'running' && job.email && job.manual_otp_required && <Field className="min-w-0"><FieldLabel htmlFor={`manual-otp-${job.id}`} className="sr-only">任务 {job.id} 的邮箱验证码</FieldLabel><InputGroup><InputGroupInput id={`manual-otp-${job.id}`} value={manualCodes[job.id] ?? ''} onChange={(event) => { const value = event.currentTarget.value; setManualCodes((current) => ({ ...current, [job.id]: value })) }} placeholder="OTP" maxLength={8} /><InputGroupAddon align="inline-end"><InputGroupButton variant="outline" disabled={!manualCodes[job.id]?.trim() || otpPending === job.id} onClick={() => void submitOtp(job)}>提交 OTP</InputGroupButton></InputGroupAddon></InputGroup></Field>}
                       <Button size="icon-sm" variant="ghost" aria-label={`查看任务 ${job.id} 日志`} onClick={() => { setLogJob(job); setLog('') }}><FileText aria-hidden="true" /></Button>
-                      {['pending', 'running', 'stopping'].includes(job.status) && <ConfirmAction title={`停止任务 ${job.id}？`} description={`当前状态：${job.status}；${job.email || '邮箱尚未分配'}。`} confirmLabel="停止任务" onConfirm={() => void stopJob(job)} triggerSize="icon-sm" triggerVariant="ghost"><Square aria-hidden="true" /></ConfirmAction>}
-                      {job.retryable && <ConfirmAction title="重试此任务？" description={job.retry_action === 'codex' ? '将仅补跑 Codex 授权。' : '将创建一个新的完整注册任务。'} confirmLabel={job.retry_label || '重试'} onConfirm={() => void retryJob(job)} triggerSize="icon-sm" triggerVariant="ghost"><RotateCcw aria-hidden="true" /></ConfirmAction>}
-                      {!['running', 'stopping'].includes(job.status) && <ConfirmAction title={`删除任务 ${job.id}？`} description="任务记录与运行日志将被删除。" confirmLabel="删除任务" onConfirm={() => void deleteJob(job)} triggerSize="icon-sm" triggerVariant="ghost"><Trash2 aria-hidden="true" /></ConfirmAction>}
+                      {['pending', 'running', 'stopping'].includes(job.status) && <ConfirmAction title={`停止任务 ${job.id}？`} description={`当前状态：${job.status}；${job.email || '邮箱尚未分配'}。`} confirmLabel="停止任务" onConfirm={() => void stopJob(job)} triggerVariant="ghost"><OctagonX data-icon="inline-start" aria-hidden="true" />停止任务</ConfirmAction>}
+                      {job.retryable && ['registration', 'codex'].includes(job.retry_action || '') && <ConfirmAction title={job.retry_action === 'codex' ? '补跑 Codex？' : '重试原邮箱注册？'} description={job.retry_action === 'codex' ? '仅为已有完整账号补跑 Codex 授权，不重新注册、不领取邮箱。' : '仅使用此任务原邮箱重新注册；原邮箱不可用则拒绝，不另领邮箱。'} confirmLabel={job.retry_action === 'codex' ? '补跑 Codex' : '重试原邮箱注册'} onConfirm={() => void retryJob(job)} disabled={retryPending} triggerVariant="outline"><RotateCcw aria-hidden="true" />{job.retry_action === 'codex' ? '补跑 Codex' : '重试原邮箱注册'}</ConfirmAction>}
+                      {!['running', 'stopping'].includes(job.status) && <ConfirmAction title={`删除任务 ${job.id}？`} description="任务记录与运行日志将被删除。" confirmLabel="删除任务" onConfirm={() => void deleteJob(job)} triggerVariant="ghost"><Trash2 data-icon="inline-start" aria-hidden="true" />删除任务</ConfirmAction>}
                     </div></TableCell>
                   </TableRow>
                 ))}

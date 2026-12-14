@@ -32,7 +32,7 @@
 - ``requests.SSLError`` 是 ``ConnectionError`` 的子类，随第二行归 ``network``。
   ``requests.ProxyError`` 同为 ``ConnectionError`` 子类，显式列出只为表明它在这一行。这两个类
   ``requests`` 顶层没有再导出，必须从 ``requests.exceptions`` 取。
-- ``_RegistrationFailure``、``PasswordRejectedError``、``PasswordRegistrationRejectedError``、
+- ``_RegistrationFailure``、``PasswordRegistrationRejectedError``、
   ``StopRequested`` 以及任何未列出的异常，归 ``unknown``。
 
 与 OSS 的两处对照：

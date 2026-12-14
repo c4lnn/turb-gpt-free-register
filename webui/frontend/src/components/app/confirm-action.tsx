@@ -1,4 +1,4 @@
-import type { ComponentProps, ReactNode } from 'react'
+import { useState, type ComponentProps, type ReactNode } from 'react'
 import { Button } from '@/components/ui/button'
 import {
   AlertDialog,
@@ -35,8 +35,10 @@ export function ConfirmAction({
   disabled = false,
   onConfirm,
 }: ConfirmActionProps) {
+  const [open, setOpen] = useState(false)
+
   return (
-    <AlertDialog>
+    <AlertDialog open={open} onOpenChange={setOpen}>
       <AlertDialogTrigger render={<Button variant={triggerVariant} size={triggerSize} disabled={disabled} />}>
         {children}
       </AlertDialogTrigger>
@@ -47,7 +49,7 @@ export function ConfirmAction({
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>{cancelLabel}</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={onConfirm}>
+          <AlertDialogAction variant="destructive" onClick={() => { setOpen(false); onConfirm() }}>
             {confirmLabel}
           </AlertDialogAction>
         </AlertDialogFooter>

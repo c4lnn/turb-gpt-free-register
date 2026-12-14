@@ -11,6 +11,21 @@
 """
 from config.env_loader import apply_env_overrides
 import random
+import os
+
+
+REGISTRATION_IP_COUNTRY = "BR"
+
+
+def normalize_registration_ip_country(value) -> str:
+    if not isinstance(value, str) or value.strip().upper() not in {"US", "JP", "BR", "VN"}:
+        raise ValueError("REGISTRATION_IP_COUNTRY 必须单选美国、日本、巴西或越南（US/JP/BR/VN）")
+    return value.strip().upper()
+
+
+def get_registration_ip_country() -> str:
+    """注册任务启动时校验；非法环境配置不阻止 WebUI 加载修复。"""
+    return normalize_registration_ip_country(REGISTRATION_IP_COUNTRY)
 
 
 # 本地代理入口；实际出口地区以代理/分流规则为准。
@@ -58,6 +73,9 @@ def pick_proxy() -> str:
 
 # 兼容入口：默认每次进程启动随机选一个，作为本次注册全程的固定代理
 PROXY = pick_proxy()
+
+# 此字段保留显式空值，延迟到任务启动校验。
+REGISTRATION_IP_COUNTRY = os.environ.get("REGISTRATION_IP_COUNTRY", REGISTRATION_IP_COUNTRY)
 
 # ---- .env overrides for WebUI editable fields ----
 apply_env_overrides(globals(), {

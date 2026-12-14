@@ -388,8 +388,8 @@ def _compact_job_for_list(row: dict) -> dict:
     }
     for key in (
         "job_type", "account_id", "parent_job_id", "retry_attempt", "email", "started_at", "completed_at",
-        "display_status", "retryable", "retry_action", "retry_label",
-        "manual_otp_required", "error_code", "error_stage", "registration",
+        "display_status", "retryable", "retry_action", "retry_label", "retry_reason",
+        "manual_otp_required", "error_code", "error_stage", "failure_category", "registration",
     ):
         value = row.get(key)
         if value is not None and value != "" and value is not False:
@@ -418,9 +418,13 @@ def _enrich_job_rows(rows: list[dict], manual_otp_required: bool) -> None:
     terminal_statuses = {"failed", "stopped", "cancelled", "partial_success"}
     needs_account_snapshot = any(str(row.get("status") or "") in terminal_statuses for row in rows)
     account_snapshot = db.get_retry_account_snapshot() if needs_account_snapshot else None
+    candidates = [row.get("email") for row in rows
+                  if row.get("status") == "failed" and row.get("failure_category") in {"network", "unknown"}
+                  and row.get("job_type", "registration") == "registration"]
+    email_snapshot = db.get_registration_email_snapshot(candidates) if candidates else {}
     for row in rows:
         row["manual_otp_required"] = manual_otp_required
-        row.update(svc.get_retry_info(row, account_snapshot=account_snapshot))
+        row.update(svc.get_retry_info(row, account_snapshot=account_snapshot, email_snapshot=email_snapshot))
 
 def create_app(auth_code: str | None = None) -> Flask:
     frontend_dist = FRONTEND_DIST
@@ -2403,7 +2407,8 @@ def create_app(auth_code: str | None = None) -> Flask:
             workers = max(1, min(16, int(data.get("workers", svc.get_executor_workers()))))
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "workers 非法"}), 400
-        result = svc.retry_job(job_id, workers=workers)
+        intent = data.get("retry_action")
+        result = svc.retry_job(job_id, workers=workers, **({"retry_action": intent} if intent is not None else {}))
         if not result.get("ok"):
             return jsonify(result), int(result.get("status") or 400)
         return jsonify(result)
@@ -2422,6 +2427,9 @@ def create_app(auth_code: str | None = None) -> Flask:
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "workers 非法"}), 400
 
+        retry_actions = data.get("retry_actions", {})
+        if not isinstance(retry_actions, dict):
+            return jsonify({"ok": False, "error": "retry_actions 必须是按任务 ID 索引的对象"}), 400
         started: list[dict] = []
         reused: list[dict] = []
         skipped: list[dict] = []
@@ -2435,7 +2443,8 @@ def create_app(auth_code: str | None = None) -> Flask:
             if one_id in seen:
                 continue
             seen.add(one_id)
-            result = svc.retry_job(one_id, workers=workers)
+            intent = retry_actions.get(str(one_id))
+            result = svc.retry_job(one_id, workers=workers, **({"retry_action": intent} if intent is not None else {}))
             if not result.get("ok"):
                 skipped.append({"id": one_id, "reason": result.get("error") or "不能重试"})
             elif result.get("reused"):

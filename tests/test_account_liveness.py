@@ -13,6 +13,7 @@ import requests
 
 from config.browser import build_browser_environment
 from core.openai.transport.session import BrowserSession
+from core.infra.job_context import StopRequested
 
 import core.openai.account.account_liveness as liveness
 
@@ -20,8 +21,10 @@ import core.openai.account.account_liveness as liveness
 class _DummyHttpSession:
     def __init__(self):
         self.closed = False
+        self.close_count = 0
 
     def close(self):
+        self.close_count += 1
         self.closed = True
 
 
@@ -81,6 +84,9 @@ class AccountLivenessTests(unittest.TestCase):
         password_patch = patch.object(liveness, "_account_registration_password", return_value="")
         password_patch.start()
         self.addCleanup(password_patch.stop)
+        totp_patch = patch.object(liveness, "_account_totp_secret", return_value="")
+        totp_patch.start()
+        self.addCleanup(totp_patch.stop)
         _DummyBrowserSession.created = []
 
     def test_preflight_preserves_explicit_direct_route_and_skips_providers(self):
@@ -408,8 +414,8 @@ class AccountLivenessTests(unittest.TestCase):
             email_source=None,
             fingerprint_state=state,
         )
-        self.assertTrue(reauth_session.session.closed)
-        self.assertTrue(full_session.session.closed)
+        self.assertEqual(reauth_session.session.close_count, 1)
+        self.assertEqual(full_session.session.close_count, 1)
 
     def test_live_success_queries_plan_before_session_closes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -444,6 +450,33 @@ class AccountLivenessTests(unittest.TestCase):
             self.assertFalse(result["plan_result"]["ok"])
             self.assertTrue(session.session.closed)
 
+    def test_password_failure_keeps_liveness_failed_without_downstream_authentication(self):
+        for error in (_http_error(201), _http_error(302), _http_error(401), _http_error(503),
+                      ValueError("fixture-invalid-json"), requests.ConnectionError("fixture-network")):
+            with self.subTest(error=type(error).__name__, status=getattr(error.response, "status_code", None)
+                              if isinstance(error, requests.HTTPError) else None), tempfile.TemporaryDirectory() as tmp:
+                session = _DummyBrowserSession(proxy="")
+                authenticated = MagicMock()
+                with patch.object(liveness, "_LOG_DIR", Path(tmp)), \
+                     patch.object(liveness, "_stored_access_token", return_value="old-token"), \
+                     patch.object(liveness, "_account_totp_secret", return_value="saved-secret"), \
+                     patch.object(liveness, "_account_registration_password", return_value="saved-password"), \
+                     patch.object(liveness, "_network_preflight_with_retry", return_value=(session, "auth-url")), \
+                     patch.object(liveness, "follow_authorize", return_value="https://auth.openai.com/log-in/password"), \
+                     patch.object(liveness, "verify_login_password", side_effect=error) as verify, \
+                     patch.object(liveness, "_validate_with_retry") as otp, \
+                     patch.object(liveness, "_mfa_issue_challenge") as issue, \
+                     patch.object(liveness, "_mfa_verify") as totp, \
+                     patch.object(liveness, "_follow_continue_and_fetch") as callback:
+                    result = liveness.check_account_liveness("user@example.test", on_authenticated=authenticated)
+                self.assertFalse(result["ok"])
+                self.assertEqual(result["status"], "failed")
+                self.assertNotIn("access_token", result)
+                self.assertTrue(session.session.closed)
+                verify.assert_called_once()
+                for downstream in (otp, issue, totp, callback, authenticated):
+                    downstream.assert_not_called()
+
     def test_full_web_login_failure_closes_session_before_ownership_transfer(self):
         for stage in ('authorize', 'deactivated', 'otp'):
             with self.subTest(stage=stage):
@@ -451,9 +484,9 @@ class AccountLivenessTests(unittest.TestCase):
                 error = RuntimeError('failed at ' + stage)
                 with patch.object(liveness, '_network_preflight_with_retry', return_value=(session, 'https://auth.example/authorize')), \
                      patch.object(liveness, 'follow_authorize', side_effect=error if stage == 'authorize' else None,
-                                  return_value='https://auth.example/email-verification'), \
+                                  return_value='https://auth.openai.com/email-verification'), \
                      patch.object(liveness, 'detect_account_unusable_text', return_value='account_deactivated' if stage == 'deactivated' else None), \
-                     patch.object(liveness, '_login_via_password_or_otp', side_effect=error if stage == 'otp' else None), \
+                     patch.object(liveness, '_validate_with_retry', side_effect=error if stage == 'otp' else None), \
                      patch.object(liveness, 'close_browser_session', wraps=liveness.close_browser_session) as close:
                     expected = liveness.AccountUnusableError if stage == 'deactivated' else RuntimeError
                     with self.assertRaises(expected):
@@ -466,9 +499,10 @@ class AccountLivenessTests(unittest.TestCase):
         session = _DummyBrowserSession(proxy='')
         info = {'accessToken': 'fresh-token'}
         with patch.object(liveness, '_network_preflight_with_retry', return_value=(session, 'https://auth.example/authorize')), \
-             patch.object(liveness, 'follow_authorize', return_value='https://auth.example/email-verification'), \
+             patch.object(liveness, 'follow_authorize', return_value='https://auth.openai.com/email-verification'), \
              patch.object(liveness, 'detect_account_unusable_text', return_value=None), \
-             patch.object(liveness, '_login_via_password_or_otp', return_value=info), \
+             patch.object(liveness, '_validate_with_retry', return_value={"continue_url": "https://chatgpt.com/api/auth/callback/openai"}), \
+             patch.object(liveness, '_follow_continue_and_fetch', return_value=info), \
              patch.object(liveness, 'close_browser_session') as close:
             returned, result = liveness._login_via_full_web_flow('user@example.com', '',
                 email_source=None, fingerprint_state={})
@@ -590,7 +624,7 @@ class AccountLivenessTests(unittest.TestCase):
                      patch.object(liveness, "_account_totp_secret", return_value="secret-fixture"), \
                      patch.object(liveness, "_account_totp_code", return_value="000000"), \
                      patch.object(liveness, "_follow_continue_and_fetch", return_value={"accessToken": "fixture"}), \
-                     patch.object(liveness, "_login_via_email_otp", return_value={"accessToken": "fixture"}), \
+                     patch.object(liveness, "_validate_with_retry", return_value={"continue_url": "https://chatgpt.com/api/auth/callback/openai"}), \
                      patch.object(openai_auth, "SentinelSDK", SDK), \
                      patch.object(openai_auth, "_proxy_retry_config", return_value=(1, 0)), \
                      patch("core.openai.transport.session.random.getrandbits", side_effect=[11, 12, 21, 22, 31, 32]), \
@@ -727,5 +761,221 @@ class AccountLivenessTests(unittest.TestCase):
             "document-1-next",
         )
         self.assertEqual(len(session.posts), 1)
+
+    def test_reauth_otp_preserves_structured_response_without_continue_url(self):
+        state = {"page": {"type": "workspace", "payload": {"workspaces": [{"id": "ws"}]}},
+                 "verification": {"method": "email"}}
+        with patch.object(liveness, "wait_for_otp", return_value="000000"), \
+             patch.object(liveness, "human_delay"), \
+             patch.object(liveness, "_validate_reauth_otp", return_value=state):
+            result = liveness._validate_reauth_with_retry(_DummyBrowserSession(), "user@example.test", 1)
+        self.assertIs(result, state)
+
+    def test_reauth_hands_complete_workspace_state_to_existing_generic_finalizer(self):
+        session = _DummyBrowserSession()
+        state = {
+            "page": {"type": "workspace", "payload": {"workspaces": [{"id": "ws-fixture"}]}},
+            "continue_url": "https://auth.openai.com/workspace?id=ws-fixture",
+            "verification": {"method": "email"},
+        }
+
+        def finalize(ctx):
+            self.assertIs(ctx.state, state)
+            self.assertIs(ctx.session, session)
+            self.assertEqual(ctx.entry, liveness.AuthEntry.LIVENESS_REAUTH)
+            self.assertEqual(ctx.callback_referer, "https://auth.openai.com/email-verification")
+            return {"accessToken": "fresh"}
+
+        with patch.object(liveness, "_trigger_reauth_with_retry", return_value="auth-url") as trigger, \
+             patch.object(liveness, "_follow_reauth_with_retry", return_value="https://auth.openai.com/email-verification") as navigate, \
+             patch.object(liveness, "_validate_reauth_with_retry", return_value=state) as otp, \
+             patch.object(liveness, "_finalize_liveness_auth", side_effect=finalize) as complete, \
+             patch("core.openai.auth.openai_auth.probe_registration_state") as probe, \
+             patch.object(liveness, "human_delay"):
+            result = liveness._login_via_reauth(session, "user@example.test", 1)
+        self.assertEqual(result["accessToken"], "fresh")
+        trigger.assert_called_once()
+        navigate.assert_called_once()
+        otp.assert_called_once()
+        complete.assert_called_once()
+        probe.assert_not_called()
+        self.assertEqual(session.session.close_count, 0)
+
+    def test_liveness_entries_reject_illegal_next_state_before_more_writes(self):
+        states = (
+            {"page": {"type": "about_you"}, "continue_url": "https://auth.openai.com/about-you"},
+            {"page": {"type": "login_password"}, "continue_url": "https://auth.openai.com/email-verification"},
+            {"continue_url": "https://auth.openai.com/unrecognized"},
+            {"page": {"type": "email_otp_verification"}},
+        )
+        for entry in ("reauth", "login"):
+            for state in states:
+                with self.subTest(entry=entry, state=state), \
+                     patch.object(liveness, "_trigger_reauth_with_retry", return_value="auth-url") as trigger, \
+                     patch.object(liveness, "_follow_reauth_with_retry", return_value="https://auth.openai.com/email-verification"), \
+                     patch.object(liveness, "_network_preflight_with_retry") as preflight, \
+                     patch.object(liveness, "follow_authorize", return_value="https://auth.openai.com/email-verification"), \
+                     patch.object(liveness, "_validate_reauth_with_retry", return_value=state) as reauth_otp, \
+                     patch.object(liveness, "_validate_with_retry", return_value=state) as login_otp, \
+                     patch.object(liveness, "verify_login_password") as password, \
+                     patch.object(liveness, "_mfa_issue_challenge") as issue, \
+                     patch.object(liveness, "_follow_continue_and_fetch") as finalize, \
+                     patch("core.openai.auth.openai_auth.probe_registration_state") as probe, \
+                     patch.object(liveness, "human_delay"):
+                    session = _DummyBrowserSession()
+                    preflight.return_value = (session, "auth-url")
+                    with self.assertRaises(RuntimeError):
+                        if entry == "reauth":
+                            liveness._login_via_reauth(session, "user@example.test", 1)
+                        else:
+                            liveness._login_via_full_web_flow("user@example.test", "", email_source=None, fingerprint_state={})
+                    self.assertEqual((reauth_otp if entry == "reauth" else login_otp).call_count, 1)
+                    for downstream in (password, issue, finalize, probe):
+                        downstream.assert_not_called()
+                    self.assertEqual(session.session.close_count, 0 if entry == "reauth" else 1)
+                    self.assertEqual(trigger.call_count, 1 if entry == "reauth" else 0)
+
+    def test_initial_unknown_or_profile_landing_never_uses_local_password_or_otp(self):
+        for entry in ("reauth", "login"):
+            for landing in ("https://auth.openai.com/unrecognized", "https://auth.openai.com/about-you"):
+                with self.subTest(entry=entry, landing=landing):
+                    session = _DummyBrowserSession()
+                    with patch.object(liveness, "_trigger_reauth_with_retry", return_value="auth-url"), \
+                         patch.object(liveness, "_follow_reauth_with_retry", return_value=landing), \
+                         patch.object(liveness, "_network_preflight_with_retry", return_value=(session, "auth-url")), \
+                         patch.object(liveness, "follow_authorize", return_value=landing), \
+                         patch.object(liveness, "_account_registration_password", return_value="saved-password"), \
+                         patch.object(liveness, "verify_login_password") as password, \
+                         patch.object(liveness, "_validate_reauth_with_retry") as reauth_otp, \
+                         patch.object(liveness, "_validate_with_retry") as otp, \
+                         patch("core.openai.auth.openai_auth.create_account") as profile, \
+                         patch("core.openai.auth.openai_auth.navigate_create_account_password") as set_password, \
+                         patch("core.openai.auth.openai_auth.probe_registration_state") as probe, \
+                         patch.object(liveness, "_follow_continue_and_fetch") as finalize, \
+                         patch.object(liveness, "human_delay"):
+                        with self.assertRaises(RuntimeError):
+                            if entry == "reauth":
+                                liveness._login_via_reauth(session, "user@example.test", 1)
+                            else:
+                                liveness._login_via_full_web_flow("user@example.test", "", email_source=None, fingerprint_state={})
+                    for write in (password, reauth_otp, otp, profile, set_password, probe, finalize):
+                        write.assert_not_called()
+
+    def test_empty_token_never_becomes_success_for_either_entry(self):
+        for entry in ("reauth", "login"):
+            with self.subTest(entry=entry):
+                session = _DummyBrowserSession()
+                state = {"continue_url": "https://chatgpt.com/api/auth/callback/openai"}
+                with patch.object(liveness, "_trigger_reauth_with_retry", return_value="auth-url"), \
+                     patch.object(liveness, "_follow_reauth_with_retry", return_value="https://auth.openai.com/email-verification"), \
+                     patch.object(liveness, "_network_preflight_with_retry", return_value=(session, "auth-url")), \
+                     patch.object(liveness, "follow_authorize", return_value="https://auth.openai.com/email-verification"), \
+                     patch.object(liveness, "_validate_reauth_with_retry", return_value=state), \
+                     patch.object(liveness, "_validate_with_retry", return_value=state), \
+                     patch.object(liveness, "_follow_continue_and_fetch", return_value={"accessToken": ""}) as finalize, \
+                     patch.object(liveness, "human_delay"):
+                    with self.assertRaises(RuntimeError):
+                        if entry == "reauth":
+                            liveness._login_via_reauth(session, "user@example.test", 1)
+                        else:
+                            liveness._login_via_full_web_flow("user@example.test", "", email_source=None, fingerprint_state={})
+                finalize.assert_called_once()
+
+    def test_callback_and_session_have_separate_three_attempt_budgets(self):
+        session = _DummyBrowserSession()
+        with patch.object(liveness, "follow_oauth_callback", side_effect=[_http_error(403), _http_error(503), "done"]) as callback, \
+             patch.object(liveness, "fetch_session", side_effect=[_http_error(403), TimeoutError("timed out"), {"accessToken": "fresh"}]) as fetch, \
+             patch.object(liveness.time, "sleep"):
+            result = liveness._follow_continue_and_fetch(session, "callback", referer="referer")
+        self.assertEqual(result["accessToken"], "fresh")
+        self.assertEqual(callback.call_count, 3)
+        self.assertEqual(fetch.call_count, 3)
+        self.assertTrue(all(call.kwargs["raise_for_status"] for call in callback.call_args_list))
+
+    def test_callback_final_failure_never_reads_old_session(self):
+        for error, attempts in ((_http_error(503), 3), (ValueError("invalid callback"), 1), (StopRequested("stop timeout"), 1)):
+            with self.subTest(error=type(error).__name__), \
+                 patch.object(liveness, "follow_oauth_callback", side_effect=error) as callback, \
+                 patch.object(liveness, "fetch_session", return_value={"accessToken": "old"}) as fetch, \
+                 patch.object(liveness.time, "sleep"):
+                with self.assertRaises(type(error)) as raised:
+                    liveness._follow_continue_and_fetch(_DummyBrowserSession(), "callback", referer="referer")
+                self.assertIs(raised.exception, error)
+                self.assertEqual(callback.call_count, attempts)
+                fetch.assert_not_called()
+
+    def test_read_exhaustion_does_not_replay_successful_callback(self):
+        with patch.object(liveness, "follow_oauth_callback") as callback, \
+             patch.object(liveness, "fetch_session", side_effect=_http_error(503)) as fetch, \
+             patch.object(liveness.time, "sleep"):
+            with self.assertRaises(requests.HTTPError):
+                liveness._follow_continue_and_fetch(_DummyBrowserSession(), "callback", referer="referer")
+        callback.assert_called_once()
+        self.assertEqual(fetch.call_count, 3)
+
+    def test_replacement_failure_never_closes_old_session_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = _DummyBrowserSession(proxy="proxy")
+            new = _DummyBrowserSession(proxy="proxy")
+            with patch.object(liveness, "_LOG_DIR", Path(tmp)), \
+                 patch.object(liveness, "_stored_access_token", return_value="old-token"), \
+                 patch.object(liveness, "_new_fingerprint_pinned_session", return_value=old), \
+                 patch.object(liveness, "_warm_authenticated_session"), \
+                 patch.object(liveness, "human_delay"), \
+                 patch.object(liveness, "_login_via_reauth", side_effect=_http_error(503)), \
+                 patch.object(liveness, "_network_preflight_with_retry", return_value=(new, "auth-url")), \
+                 patch.object(liveness, "follow_authorize", side_effect=ValueError("invalid state")):
+                result = liveness.check_account_liveness("user@example.test")
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(old.session.close_count, 1)
+            self.assertEqual(new.session.close_count, 1)
+
+    def test_stop_is_preserved_and_each_current_owner_closes_once(self):
+        for entry in ("reauth", "login", "preflight", "consumer"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as tmp:
+                session = _DummyBrowserSession()
+                stop = StopRequested("stop timeout")
+                def consume(result, active):
+                    self.assertIs(active, session)
+                    self.assertFalse(active.session.closed)
+                    raise stop
+                with patch.object(liveness, "_LOG_DIR", Path(tmp)), \
+                     patch.object(liveness, "_stored_access_token", return_value="old" if entry == "reauth" else ""), \
+                     patch.object(liveness, "_new_fingerprint_pinned_session", return_value=session), \
+                     patch.object(liveness, "_warm_authenticated_session"), \
+                     patch.object(liveness, "_login_via_reauth", side_effect=stop) as reauth, \
+                     patch.object(liveness, "_network_preflight_with_retry", return_value=(session, "auth-url")) if entry != "preflight" else patch.object(liveness, "_warm_login_fingerprint_context", side_effect=stop), \
+                     patch.object(liveness, "follow_authorize", side_effect=stop if entry == "login" else None,
+                                  return_value="https://chatgpt.com/api/auth/callback/openai"), \
+                     patch.object(liveness, "_follow_continue_and_fetch", return_value={"accessToken": "fresh"}), \
+                     patch.object(liveness, "human_delay"):
+                    with self.assertRaises(StopRequested) as raised:
+                        liveness.check_account_liveness("user@example.test", on_authenticated=consume)
+                self.assertIs(raised.exception, stop)
+                self.assertEqual(session.session.close_count, 1)
+                self.assertFalse(liveness.is_checking("user@example.test"))
+
+    def test_session_cleanup_failure_does_not_override_live_or_stop(self):
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped), tempfile.TemporaryDirectory() as tmp:
+                session = _DummyBrowserSession()
+                stop = StopRequested("stop")
+                with patch.object(liveness, "_LOG_DIR", Path(tmp)), \
+                     patch.object(liveness, "_stored_access_token", return_value="old"), \
+                     patch.object(liveness, "_new_fingerprint_pinned_session", return_value=session), \
+                     patch.object(liveness, "_warm_authenticated_session"), \
+                     patch.object(liveness, "_login_via_reauth", side_effect=stop if stopped else None,
+                                  return_value={"accessToken": "fresh"}), \
+                     patch.object(liveness, "close_browser_session", side_effect=OSError("close failed")) as close, \
+                     patch.object(liveness, "human_delay"):
+                    if stopped:
+                        with self.assertRaises(StopRequested) as raised:
+                            liveness.check_account_liveness("user@example.test")
+                        self.assertIs(raised.exception, stop)
+                    else:
+                        result = liveness.check_account_liveness("user@example.test")
+                        self.assertEqual(result["status"], "live")
+                close.assert_called_once_with(session)
+
 if __name__ == "__main__":
     unittest.main()

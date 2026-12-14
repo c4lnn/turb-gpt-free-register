@@ -88,10 +88,24 @@ _POLL_INTERVAL = 0.25
 class SentinelSDKError(RuntimeError):
     """安全的结构化 SDK 宿主失败，不含原始 stdout/stderr 或凭据。"""
 
-    def __init__(self, message: str, category: str, phase: str = ""):
+    COOKIE_DIAGNOSTIC_FIELDS = frozenset({
+        "cookie_device_id_present", "cookie_device_id_matches_input",
+        "projected_cookie_device_id_present", "token_id_matches_projected_cookie",
+    })
+    DIAGNOSTIC_FIELDS = frozenset({
+        *(f"{field}_{check}" for field in ("c", "id", "flow") for check in ("present", "type_match", "match")),
+        "input_device_id_changed", "input_flow_changed", "input_cookie_changed", "input_profile_changed",
+        *COOKIE_DIAGNOSTIC_FIELDS,
+    })
+
+    def __init__(self, message: str, category: str, phase: str = "", *, diagnostics: dict | None = None):
         super().__init__(message)
         self.category = category
         self.stage = phase
+        self.diagnostics = {
+            key: value for key, value in (diagnostics or {}).items()
+            if key in self.DIAGNOSTIC_FIELDS and type(value) is bool
+        }
 
 
 def _resolve_node_executable() -> str:
@@ -214,9 +228,25 @@ class SentinelSDK:
         if (not isinstance(token, dict) or not token
                 or (proof_required and (not isinstance(token.get("p"), str) or not token["p"].strip()))):
             raise SentinelSDKError("SDK 未返回有效主 token", "empty_main_token", "solve")
+        cookie_diagnostics = resp.get("diagnostics")
+        cookie_diagnostics = {
+            key: value for key, value in cookie_diagnostics.items()
+            if key in SentinelSDKError.COOKIE_DIAGNOSTIC_FIELDS and type(value) is bool
+        } if isinstance(cookie_diagnostics, dict) else {}
+        if cookie_diagnostics:
+            logger.info("[Sentinel] Cookie 设备身份比较：%s", " ".join(
+                f"{key}={value}" for key, value in cookie_diagnostics.items()
+            ))
         if (token.get("c") != challenge["token"] or token.get("id") != self.device_id
                 or token.get("flow") != self.flow):
-            raise SentinelSDKError("SDK 主 token 与当前上下文不一致", "token_context_mismatch", "solve")
+            diagnostics = dict(cookie_diagnostics)
+            for field, expected in (("c", challenge["token"]), ("id", self.device_id), ("flow", self.flow)):
+                actual = token.get(field)
+                diagnostics[f"{field}_present"] = field in token
+                diagnostics[f"{field}_type_match"] = type(actual) is type(expected)
+                diagnostics[f"{field}_match"] = actual == expected
+            raise SentinelSDKError("SDK 主 token 与当前上下文不一致", "token_context_mismatch", "solve",
+                                   diagnostics=diagnostics)
         token_str = json.dumps(token, separators=(",", ":"), ensure_ascii=False)
 
         so = resp.get("so")

@@ -342,6 +342,9 @@ function createCookieJar(initialCookie = "") {
     values.set(trimmed.slice(0, idx), trimmed.slice(idx + 1));
   }
   return {
+    get(name) {
+      return values.get(name);
+    },
     get cookie() {
       return [...values.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
     },
@@ -1241,6 +1244,19 @@ function buildCookieHeader(deviceId, cookie) {
   return pairs.join("; ");
 }
 
+function cookieIdentityDiagnostics(inputCookie, projectedCookie, deviceId, token) {
+  // 使用与文档相同的解析规则；原始 Cookie 只去重，不补设备值。
+  const inputId = createCookieJar(buildCookieHeader("", inputCookie)).get("oai-did");
+  const projectedId = createCookieJar(projectedCookie).get("oai-did");
+  return {
+    cookie_device_id_present: inputId !== undefined,
+    cookie_device_id_matches_input: inputId !== undefined && inputId === String(deviceId || ""),
+    projected_cookie_device_id_present: projectedId !== undefined,
+    token_id_matches_projected_cookie: projectedId !== undefined
+      && typeof token?.id === "string" && token.id === projectedId,
+  };
+}
+
 function buildOptions(msg, flow) {
   const screen = {
     width: Number(msg.screen?.width || 0),
@@ -1342,8 +1358,10 @@ async function runProtocol() {
 
     let context;
     let clearTimers;
+    let projectedCookie;
     try {
       ({ context, clearTimers } = createBrowserContext(options));
+      projectedCookie = context.document.cookie;
       const sdkCode = fs.readFileSync(sdkPath, "utf8");
       vm.runInContext(sdkCode, context, { filename: sdkPath });
       if (!context.SentinelSDK || typeof context.SentinelSDK.token !== "function") {
@@ -1372,7 +1390,8 @@ async function runProtocol() {
       }
     });
 
-    state = { context, clearTimers, flow, tokenPromise, solveDeferred };
+    state = { context, clearTimers, flow, tokenPromise, solveDeferred,
+      inputCookie: String(msg.cookie || ""), deviceId: String(msg.device_id || ""), projectedCookie };
   }
 
   async function handleSolve(msg) {
@@ -1437,6 +1456,7 @@ async function runProtocol() {
       flow: state.flow,
       token: tokenPayload,
       so: soPayload,
+      diagnostics: cookieIdentityDiagnostics(state.inputCookie, state.projectedCookie, state.deviceId, tokenPayload),
     });
     shutdown();
   }
@@ -1493,4 +1513,5 @@ module.exports = {
   runProtocol,
   buildOptions,
   createBrowserContext,
+  cookieIdentityDiagnostics,
 };

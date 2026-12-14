@@ -99,7 +99,7 @@ function groupIntro(name: string) {
     '邮箱 / OTP': '邮箱来源、OTP 等待与各邮箱服务商参数。',
     '接码平台': '接码通道、国家代码与本地取号服务参数。',
     '人工节奏': '注册流程中的随机停顿节奏。',
-    '浏览器画像': '浏览器语言、时区与出口 IP 画像。',
+    '浏览器画像': '通用语言与时区画像仅非注册使用；注册由注册 IP 国家决定。',
     '代理池': '代理列表与套餐网络模式。',
     Codex: 'Codex 授权地址、CPA 与 sub2api 配置。',
   }
@@ -235,33 +235,35 @@ function configFieldMatches(field: ConfigField, query: string) {
   return `${field.label} ${field.key} ${field.help ?? ''}`.toLocaleLowerCase().includes(query)
 }
 
-function getFieldChoices(field: ConfigField, currentValue: unknown, metadata: MetadataState): ConfigOption[] {
-  if (field.type === 'list_str_multiline') return []
-  let choices: ConfigOption[] = []
-  if (field.key === 'PLAN_CHECK_PROXY_MODE') {
-    choices = [
-      { value: 'auto', label: '自动（专用代理优先）' },
-      { value: 'proxy', label: '强制代理（专用代理优先）' },
-      { value: 'direct', label: '强制直连' },
-    ]
-  } else if (field.key === 'SMS_PROVIDER') {
-    choices = [
-      { value: 'grizzly', label: 'GrizzlySMS' },
-      { value: 'smsbower', label: 'SMSBower' },
-      { value: 'l', label: '本地 L' },
-      { value: 'h', label: '本地 H' },
-    ]
-  } else if (field.key === 'SMSBOWER_SERVICE' || field.key === 'SMSBOWER_COUNTRY') {
-    choices = field.key === 'SMSBOWER_SERVICE' ? metadata.services : metadata.countries
-  } else if (Array.isArray(field.options)) {
-    choices = field.options.map((option) => ({ ...option, value: String(option.value) }))
-  }
+const segmentedChoices: Partial<Record<string, ConfigOption[]>> = {
+  PLAN_CHECK_PROXY_MODE: [
+    { value: 'auto', label: '自动（专用代理优先）' },
+    { value: 'proxy', label: '强制代理（专用代理优先）' },
+    { value: 'direct', label: '强制直连' },
+  ],
+  SMS_PROVIDER: [
+    { value: 'grizzly', label: 'GrizzlySMS' },
+    { value: 'smsbower', label: 'SMSBower' },
+    { value: 'l', label: '本地 L' },
+    { value: 'h', label: '本地 H' },
+  ],
+}
 
-  const current = String(currentValue ?? '').trim()
-  if (current && !choices.some((option) => String(option.value) === current)) {
-    choices = [{ value: current, label: `当前值 (${current})` }, ...choices]
-  }
-  return choices
+function fieldControl(field: ConfigField) {
+  if (field.secret) return 'password'
+  if (field.type === 'bool') return 'switch'
+  if (field.type === 'list_str_multiline') return 'multiline'
+  if (field.control === 'ordered_multi_select' && field.key === 'EMAIL_SOURCE') return 'emailSources'
+  if (segmentedChoices[field.key]) return 'segmented'
+  if (field.key === 'SMSBOWER_SERVICE' || field.key === 'SMSBOWER_COUNTRY') return 'metadata'
+  if (field.control === 'select' || field.options?.length) return 'select'
+  if (field.type === 'int' || field.type === 'float') return 'number'
+  return 'text'
+}
+
+function withCurrentChoice(choices: ConfigOption[], current: string): ConfigOption[] {
+  if (!current || choices.some((choice) => choice.value === current)) return choices
+  return [{ value: current, label: `当前值 (${current})` }, ...choices]
 }
 
 function normalizeMetadataOptions(items: unknown): MetadataOption[] {
@@ -297,19 +299,9 @@ function ConfigInput({
   error?: string
 }) {
   const id = `setting-${field.key.toLowerCase()}`
-  const choices = getFieldChoices(field, value, metadata)
-  const selected = String(value ?? '')
-  const isMetadataField = field.key === 'SMSBOWER_SERVICE' || field.key === 'SMSBOWER_COUNTRY'
-  const selectQuery = isMetadataField ? metadataSearch : ''
-  const filteredChoices = isMetadataField && selectQuery
-    ? choices.filter((choice) => `${choice.label ?? choice.value} ${choice.value}`.toLocaleLowerCase().includes(selectQuery.toLocaleLowerCase()) || choice.value === selected)
-    : choices
-  const metadataSearchId = `${id}-search`
-  const selectItems = filteredChoices
-    .filter((choice) => choice.value !== '')
-    .map((choice) => ({ value: choice.value, label: choice.label || choice.value, disabled: choice.disabled }))
+  const kind = fieldControl(field)
 
-  if (field.type === 'bool') {
+  if (kind === 'switch') {
     return (
       <Field orientation="horizontal" data-invalid={Boolean(error) || undefined} className="rounded-lg border p-3">
         <FieldContent>
@@ -327,7 +319,7 @@ function ConfigInput({
     )
   }
 
-  if (field.control === 'ordered_multi_select' && field.key === 'EMAIL_SOURCE') {
+  if (kind === 'emailSources') {
     return <EmailSourceField field={field} value={value} onChange={onChange} error={error} />
   }
 
@@ -337,33 +329,46 @@ function ConfigInput({
     : field.help
 
   let control: ReactNode
-  if (field.key === 'PLAN_CHECK_PROXY_MODE' || field.key === 'SMS_PROVIDER') {
+  if (kind === 'segmented') {
+    const selected = String(value ?? '').trim()
+    const choices = withCurrentChoice(segmentedChoices[field.key]!, selected)
     control = (
       <ToggleGroup
         aria-label={field.label}
-        value={choices.some((choice) => choice.value === selected) ? [selected] : []}
+        value={selected ? [selected] : []}
         onValueChange={(values) => { if (values[0]) onChange(values[0]) }}
         variant="outline"
         size="sm"
         className="flex-wrap"
       >
-        {choices.filter((choice) => choice.value !== '').map((choice) => (
+        {choices.map((choice) => (
           <ToggleGroupItem key={`${field.key}-${choice.value}`} value={choice.value} disabled={choice.disabled}>
             {choice.label || choice.value}
           </ToggleGroupItem>
         ))}
       </ToggleGroup>
     )
-  } else if (choices.length || field.key === 'SMSBOWER_SERVICE' || field.key === 'SMSBOWER_COUNTRY') {
+  } else if (kind === 'select' || kind === 'metadata') {
+    const selected = String(value ?? '').trim()
+    const metadataSearchId = `${id}-search`
+    const query = kind === 'metadata' ? metadataSearch.toLocaleLowerCase() : ''
+    const choices = kind === 'metadata'
+      ? withCurrentChoice(field.key === 'SMSBOWER_SERVICE' ? metadata.services : metadata.countries, selected)
+      : (field.options ?? [])
+    const selectItems = choices
+      .filter((choice) => choice.value !== '' && (!query || choice.value === selected
+        || `${choice.label ?? ''} ${choice.value}`.toLocaleLowerCase().includes(query)))
+      .map((choice) => ({ value: String(choice.value), label: choice.label || String(choice.value), disabled: choice.disabled }))
+
     control = (
       <>
-        {isMetadataField && (
+        {kind === 'metadata' && (
           <Field className="mb-2">
             <FieldLabel htmlFor={metadataSearchId} className="text-xs">搜索{field.label}</FieldLabel>
             <Input
               id={metadataSearchId}
               type="search"
-              value={selectQuery}
+              value={metadataSearch}
               onChange={(event) => onMetadataSearch(event.currentTarget.value)}
               placeholder="输入名称、代码或 ID"
             />
@@ -371,12 +376,12 @@ function ConfigInput({
         )}
         <Select
           items={selectItems}
-          value={selected || null}
+          value={selectItems.some((choice) => choice.value === selected) ? selected : null}
           onValueChange={(next) => { if (next !== null) onChange(next) }}
-          disabled={!choices.length}
+          disabled={!selectItems.length}
         >
-          <SelectTrigger id={id} aria-invalid={Boolean(error) || undefined} className="w-full min-w-0">
-            <SelectValue placeholder={isMetadataField && !metadata.loaded ? '请先刷新服务与国家' : `选择${field.label}`} />
+          <SelectTrigger id={id} aria-invalid={Boolean(error) || undefined} className={kind === 'metadata' ? 'w-full min-w-0 max-w-xs' : 'w-full min-w-0 max-w-40'}>
+            <SelectValue placeholder={kind === 'metadata' && !metadata.loaded ? '请先刷新服务与国家' : `选择${field.label}`} />
           </SelectTrigger>
           <SelectContent>
             <SelectGroup>
@@ -390,18 +395,19 @@ function ConfigInput({
         </Select>
       </>
     )
-  } else if (field.type === 'int' || field.type === 'float') {
+  } else if (kind === 'number') {
     control = (
       <Input
         id={id}
         type="number"
+        className="max-w-40"
         step={field.type === 'float' ? 'any' : '1'}
         value={valueForInput(field, value)}
         onChange={(event) => onChange(event.currentTarget.value)}
         aria-invalid={Boolean(error) || undefined}
       />
     )
-  } else if (field.type === 'list_str_multiline') {
+  } else if (kind === 'multiline') {
     control = (
       <Textarea
         id={id}
@@ -416,7 +422,7 @@ function ConfigInput({
     control = (
       <Input
         id={id}
-        type={field.secret ? 'password' : 'text'}
+        type={kind}
         value={valueForInput(field, value)}
         onChange={(event) => onChange(event.currentTarget.value)}
         aria-invalid={Boolean(error) || undefined}
@@ -427,19 +433,19 @@ function ConfigInput({
     )
   }
 
-    return (
-      <Field data-invalid={Boolean(error) || undefined}>
-        <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
-        {help && <FieldDescription>{help}</FieldDescription>}
-        {control}
-        {field.external_url && (
-          <a className="w-fit text-sm text-primary underline underline-offset-4" href={field.external_url} target="_blank" rel="noopener noreferrer">
-            {field.external_label || '打开外部服务'}
-          </a>
-        )}
-        {error && <FieldError>{error}</FieldError>}
-      </Field>
-    )
+  return (
+    <Field data-invalid={Boolean(error) || undefined}>
+      <FieldLabel htmlFor={id}>{field.label}</FieldLabel>
+      {control}
+      {error && <FieldError>{error}</FieldError>}
+      {help && <FieldDescription>{help}</FieldDescription>}
+      {field.external_url && (
+        <a className="w-fit text-sm text-primary underline underline-offset-4" href={field.external_url} target="_blank" rel="noopener noreferrer">
+          {field.external_label || '打开外部服务'}
+        </a>
+      )}
+    </Field>
+  )
 }
 
 
@@ -637,6 +643,10 @@ export default function ConfigPage() {
     pending.forEach((field) => {
       const draft = drafts[field.key]
       if (!draft) return
+      if (field.key === 'REGISTRATION_IP_COUNTRY' && !['US', 'JP', 'BR', 'VN'].includes(String(draft.value))) {
+        validationErrors[field.key] = '请选择美国、日本、巴西或越南。'
+        return
+      }
       if (field.key === 'EMAIL_SOURCE') {
         const message = emailSourceError(field, draft.value)
         if (message) {
@@ -817,9 +827,11 @@ export default function ConfigPage() {
           search={search}
           onSearchChange={setSearch}
           searchLabel="搜索配置名称、键名或说明"
-          actions={dirtyCount > 0 ? (
-            <span className="text-sm text-muted-foreground">修改只保留在当前编辑会话中，点击保存提交。</span>
-          ) : null}
+          filters={
+            <span aria-hidden={!dirtyCount} className="text-sm text-muted-foreground aria-hidden:invisible">
+              修改只保留在当前编辑会话中，点击保存提交。
+            </span>
+          }
         />
       </div>
 
@@ -900,9 +912,9 @@ export default function ConfigPage() {
                   <FieldGroup className="sm:grid sm:grid-cols-2 sm:gap-x-5">
                     {fieldsToRender.map((field) => {
                       const value = currentFieldValue(field)
-                      const fieldError = fieldErrors[field.key] || (field.key === 'EMAIL_SOURCE' ? emailSourceError(field, value) : '')
+                      const fieldError = fieldErrors[field.key] || (field.key === 'EMAIL_SOURCE' ? emailSourceError(field, value) : field.key === 'REGISTRATION_IP_COUNTRY' && !['US', 'JP', 'BR', 'VN'].includes(String(value)) ? '请选择美国、日本、巴西或越南。' : '')
                       return (
-                        <div key={field.key} className={field.type === 'bool' || field.control === 'ordered_multi_select' || field.type === 'list_str_multiline' ? 'sm:col-span-2' : ''}>
+                        <div key={field.key} className={field.key === 'REGISTRATION_IP_COUNTRY' || field.type === 'bool' || field.control === 'ordered_multi_select' || field.type === 'list_str_multiline' ? 'sm:col-span-2' : ''}>
                           <ConfigInput
                             field={field}
                             value={value}
@@ -928,7 +940,7 @@ export default function ConfigPage() {
                   <CardContent className="min-w-0">
                     {sections.length > 0 ? (
                       <Tabs value={activeSection} onValueChange={(value) => setSubsection(name, value)} className="min-w-0">
-                        <TabsList aria-label={`${name}配置分组`} className="max-w-full flex-wrap">
+                        <TabsList aria-label={`${name}配置分组`} className="max-w-full flex-wrap group-data-horizontal/tabs:h-auto">
                           {sections.map((section) => <TabsTrigger key={section} value={section}>{section}</TabsTrigger>)}
                         </TabsList>
                         <TabsContent value={activeSection} className="min-w-0 pt-4">{groupContent}</TabsContent>

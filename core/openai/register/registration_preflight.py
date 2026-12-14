@@ -24,7 +24,7 @@ from core.openai.transport.session import reset_retryable_circuit
 logger = logging.getLogger(__name__)
 
 
-def registration_preflight(session) -> None:
+def registration_preflight(session, *, target_country: str | None = None) -> None:
     """初始 trace 冻结画像；有界 CSRF warmup 直接建立正式注册会话。"""
     job_context.check_stop_requested()
     fields = None
@@ -59,7 +59,7 @@ def registration_preflight(session) -> None:
         except Exception:
             raise RegistrationGeoError("地域观测响应无法解析", CATEGORY_GEO_PARSE, STAGE_DETECT) from None
     if fields is not None:
-        validate_session_geo(session, fields)
+        validate_session_geo(session, fields, target_country=target_country)
 
     initialize_server_device(session)
 

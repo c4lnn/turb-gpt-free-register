@@ -9,6 +9,31 @@ from webui import config_editor
 
 
 class ConfigDefaultFallbackTests(unittest.TestCase):
+    def test_registration_country_defaults_and_environment_validation(self):
+        import importlib
+        from config import proxy
+        original_constants = {key: value for key, value in vars(proxy).items() if key.isupper()}
+        with patch.object(env_loader, "_LOADED", True), patch.dict(os.environ, {}, clear=True):
+            try:
+                importlib.reload(proxy)
+                self.assertEqual(proxy.get_registration_ip_country(), "BR")
+                baseline = (proxy.PLAN_CHECK_PROXY_MODE, list(proxy.PROXY_POOL))
+                for value in ("US", "JP", "BR", "VN", " jp "):
+                    with self.subTest(value=value):
+                        os.environ["REGISTRATION_IP_COUNTRY"] = value
+                        importlib.reload(proxy)
+                        self.assertEqual(proxy.get_registration_ip_country(), value.strip().upper())
+                        self.assertEqual((proxy.PLAN_CHECK_PROXY_MODE, proxy.PROXY_POOL), baseline)
+                for value in ("", " ", "CN", "US,JP", '["US"]', "secret-invalid-value"):
+                    with self.subTest(value=value):
+                        os.environ["REGISTRATION_IP_COUNTRY"] = value
+                        importlib.reload(proxy)  # WebUI 必须仍可加载以修复配置。
+                        with self.assertRaises(ValueError) as error:
+                            proxy.get_registration_ip_country()
+                        self.assertNotIn("secret-invalid-value", str(error.exception))
+            finally:
+                vars(proxy).update(original_constants)
+
     def test_blank_env_value_uses_default_for_all_supported_types(self):
         old_loaded = env_loader._LOADED
         env_loader._LOADED = True

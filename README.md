@@ -85,14 +85,16 @@ node --version
 
 ### 注册地域与 SDK 运行要求
 
-- 注册初始化经选定路由的当前 Cloudflare trace 确认有效 IP 与受支持国家，不读取历史地域缓存、不切换直连、不要求多个 GeoIP 服务 IP 或外部时区一致。trace 在首次 warmup 前执行一次，设备重试不重复；重建或轮换后无新 trace 时，原国家只代表初始／最近旧传输观测，不保证当前出口固定。初始探测失败、未知国家或无效 IP 均停止；手动画像也不能救活未知出口国家。
-- 默认自动使用实际国家的完整语言／IANA 时区映射。关闭 `AUTO_BROWSER_LOCALE_FROM_IP` 后沿用 `BROWSER_LOCALE_PROFILE` 显式选择画像；原生调用也可通过显式 profile 的国家／locale 选择覆盖另一已知出口国家。实际国家与 `profile_country`、`locale_source` 分开记录；所选画像自身不完整或语言／时区不相容仍拒绝。AU／CA 使用本国语言与时区，不复用 GB／US 模板。
+- CLI 与后台注册在任务开始固定 `REGISTRATION_IP_COUNTRY`，仅允许美国 `US`、日本 `JP`、巴西 `BR`、越南 `VN`；新环境与缺键旧配置均默认巴西。显式空值、未知值或多选在自动领取邮箱前报错。注册用选定路由的当前 Cloudflare trace 确认有效 IP 与受支持国家，只有实测与目标一致才继续设备预热和认证。
+- 每任务国家校验最多三次，包含观测异常；设备预热重试不重复校验，整轮重试不重置额度。国家不符只在允许的代理池候选中换路由，固定代理、直连或无替代候选时立即结束；三次用完后保留末次实际错误，不再等待或新建会话。一次观测不保证后续出口固定，同一代理地址也不等于同一 IP。
+- 注册使用目标国家的默认语言／IANA 时区：`US` 为 `en-US`／`America/New_York`，`JP` 为 `ja-JP`／`Asia/Tokyo`，`BR` 为 `pt-BR`／`America/Sao_Paulo`，`VN` 为 `vi-VN`／`Asia/Ho_Chi_Minh`。这些是国家默认时区，不代表出口城市。通用 `AUTO_BROWSER_LOCALE_FROM_IP`、`BROWSER_LOCALE_PROFILE` 和手动画像不能覆盖注册门禁；独立查活、Codex 与补设 2FA 仍沿用自身配置。
 - 同国 IP 轮换、有效初始化后的额外预检不可达或另一已知国家仅诊断，保留任务内冻结画像；后续成功响应明确为未知国家仍停止。有效服务端 `oai-did` 是独立前提，CSRF 200 或 403 但没有有效设备 cookie 都不能继续认证。
 - 设备 warmup 采用限定的 navigation 转 XHR 头形态（JSON、empty／cors／same-origin、priority u=0），不额外发送 Referer／Content-Type 或导航标志，不改变其它认证请求的头。失败尝试沿用有界重试、空 CookieJar 重建和池候选策略；成功会话直接继续注册，不新增独立探针或假邮箱 POST。设备仍须域／根路径适用、非空、未过期且无歧义；wreq 的 host-only cookie 来源从真实响应及重定向恢复，不放宽门禁。
-- `proxy` 表示已有代理连接／认证失败证据；`geo_service`、`geo_parse`、`geo_incomplete`、`geo_mismatch` 分别表示服务不可用、解析失败、信息不足与所选画像自身冲突，不用于合法跨国覆盖或同国轮换。独立查活、Codex 与补设 2FA 保持原策略。
+- `registration_country_mismatch` 表示有效实测国家不符，最终归 `unknown`，摘要只保留目标、实测国家和校验次数。`proxy` 表示连接／代理失败，归 `network`；观测服务不可用、解析或完整性失败保留原有分类，不冒充已确认的国家不符。初次预检未通过时不领取或释放邮箱。
 - Python 时区数据由依赖 `tzdata` 提供，Windows 同样需要安装。SDK Date/Intl 使用冻结的 IANA 时区并按实际日期计算夏令时，不用宿主时区或当天静态长名冒充其它日期。
 - 保留 `core/openai/auth/sentinel/sdk.js` 与 `core/openai/auth/sentinel/sentinel-runner.js`。每个单 flow 使用一个短生命周期 Node 宿主完成同 VM 的 requirements/solve，HTTP challenge 仍由 Python 当前会话发起；可通过 `NODE_EXECUTABLE` 指定 Node 程序。OSS 的 QuickJS 文件名不表示本项目需要另装 QuickJS 引擎。
-- SDK 消息通过内存中的 stdin/stdout 交互，原始输出、challenge、指纹和 token 不进入诊断日志或临时 JSON；失败不回退手工 requirements 或旧 runner。主 token 与当前上下文绑定，PoW/SO 要求读取本次 challenge。
+- SDK 消息通过内存中的 stdin/stdout 交互，原始输出、challenge、指纹和 token 不进入诊断日志或临时 JSON；失败不回退手工 requirements 或旧 runner。主 token 与当前上下文绑定，PoW/SO 要求读取本次 challenge。本地一致性失败记录字段存在性、类型及值的匹配结果，并比较输入快照及 Cookie 设备身份来源；主动设置 2FA 的诊断字段见[2FA 说明](doc/registration/07-two-factor-auth.md)。
+- 主动补设 2FA 保留现有 AT 快路径；仅获准重认证时，在现有正式 CSRF 成功后、构造 signin 前，绑定当前 Jar 中唯一有效的 ChatGPT `oai-did`。不增加设备 warmup、辅助 CSRF、代理探测或旧 AT 预热；Cookie 不可用或绑定后变化即停止，不切换身份。注册和其他入口的设备策略不变。
 - 测试 WebUI 使用 5100，生产保持 5000。注册主链、2FA 分支和验证范围见 [密码注册链路总结](doc/registration-password-flow-summary.md)和 [2FA 链路总结](doc/registration-2fa-flow-summary.md)。
 
 
@@ -262,6 +264,8 @@ REMAIL_SUPPLY_POLICY=public_only
 
 在 WebUI 的「配置 → 代理池」中编辑多行文本，每行一个代理 URL；保存时忽略空行，清空后保存表示不使用代理。WebUI 将配置写入 `.env`，覆盖 `config/proxy.py` 中的默认值。
 
+同组「注册 IP 国家」为单选，中文显示美国、日本、巴西、越南，分别提交 `US/JP/BR/VN`。默认巴西（`REGISTRATION_IP_COUNTRY=BR`），缺少该键的旧 `.env` 无需保存即按巴西运行；升级前须确认出口或在此选择目标国家。非法值拒绝整个保存，不部分写入。热改只影响之后开始的注册任务，不修改进行中任务或套餐查询的路由与地区策略。
+
 如需调整源码默认值，编辑 `config/proxy.py`：
 
 ```python
@@ -411,6 +415,12 @@ WebUI 侧栏“工作空间”的导航文字使用 16px 字号，导航项高�
 | 邮箱池 | 导入邮箱、筛选来源、标记可用/失败、删除邮箱 |
 | 配置 | 修改运行配置并热加载，含 Codex、邮箱、代理、人工节奏等 |
 
+### 注册邮箱与人工重试
+
+自动任务在首次出口校验与设备预热均通过后、正式认证前才领取邮箱；之后跨轮持有，不重复领取，最终失败或停止只结算仍归本任务且无完整账号的占用。指定地址和人工预占地址不另领，纯地址文本不是领取证明。
+
+「重试原邮箱注册」仅适用于有可核实持久化池领取记录、最终为 `failed` 且类别为 `network/unknown` 的注册任务。排队时原子认领原邮箱：`available` 保留回池次数，`failed` 恢复并清零；原条目停用、删除、已用、被占用、有完整账号或缺领取证据时拒绝，不改领新邮箱。重复提交复用同链活动子任务；批量逐项返回成功和冲突，冲突后刷新列表。临时邮箱、`account` 失败和无失败类别的 `stopped/cancelled` 不提供注册重试。已有完整账号仅按独立规则提供「补跑 Codex」。详见[失败与重试](doc/registration/09-failure-and-retry.md)。
+
 ### 线程数说明
 
 - 注册线程数在每次点击「开始注册」时读取。
@@ -477,6 +487,8 @@ python tools/test_codex_oauth.py --email <已注册邮箱> --verbose
 
 ## 注册密码说明
 
+[本地协议注册完整流程](doc/registration/README.md) 按 `run_registration()` 的实际分支说明新号注册、已有账号登录、半成品续建、回调与 2FA。排查失败或部分成功时，可从总览的场景索引跳到状态字段和邮箱结算规则。
+
 注册如果遇到新版流程：
 
 ```text
@@ -500,6 +512,12 @@ REGISTER_PASSWORD = "你的固定密码"
 - 首次提交设密前按邮箱保存候选密码。设密被拒或结果未知时保留该值，同一邮箱的后续注册尝试复用它。
 - 服务端确认设密成功后，立即将密码保存到 `extra_json.registration_password`。若后续任务进入已有账号登录分支且没有已确认密码，可按该分支的验密规则尝试候选密码，验密成功并保存账号时将其保存为正式密码。仅有中间凭据的记录不计入完整账号。
 - 批次归档 `accounts/YYYYMMDD-.../注册成功账号.json` 的 `extra.registration_password`
+
+注册按 `authorize` 最终落点区分新号和已有账号；`/email-verification` 以服务端会话信息为准。正常导航后仍无法识别时，本轮不提交密码或验证码，按现有整轮预算重试。若最终失败，查看任务日志中的 `authorize_landing_unknown` 和脱敏落点。详见[注册失败处理](doc/registration-failure-outcome.md#未识别的-authorize-落点)。
+
+已有账号登录与已设密半成品续建仅接受 `password/verify` 返回 HTTP 200；任何非 200 都停止本次认证，不根据错误正文、继续地址或待发码标记转邮箱 OTP，也不自动重跑整轮。失败保留原响应供结构化分类，不一概称为密码错误；正式密码、候选密码、邮箱池状态及回池次数保持不变，候选密码不会因失败提升为正式密码。现有传输层仅对指定网络异常有界重试，不新增 HTTP 状态码重试。无可用密码或入口不支持密码时直接 OTP、验密成功后的 OTP / TOTP / 续建 / 个人选区仍保留。2FA 重认证和查活使用相同验密边界，沿用各自的外层失败处理，已有登录态及 2FA 部分成功规则不变。
+
+注册、2FA 重认证与查活共用一次认证的步骤推进，但各自保留握手、验证方式、权限和重试预算。查活优先使用本地 AT 预热后的邮箱重认证；缺少 AT 或已有 TOTP 时走完整登录，沿用本地密码快照和原请求头画像。查活不设密、建档、绑定新因子或参与注册邮箱结算；仅明确账号不可用才标记 `deactivated`，其他认证失败为 `failed`。查活回调与会话读取各最多 3 次，仅临时网络失败可重试，回调成功后不会因读取失败重放。取得新 AT 后，在原会话关闭前只查询一次套餐，套餐失败不改变 `live`；会话由当前持有方在消费结束后释放，不在结果中传递活动连接。
 
 首次保存候选密码后，提交设置请求前会以明文将该值记入注册日志。不要公开或转发该日志。OTP、TOTP secret、Cookie、Bearer token 不应记录。
 

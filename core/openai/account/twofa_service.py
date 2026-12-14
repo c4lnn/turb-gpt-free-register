@@ -8,12 +8,16 @@ from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from requests import exceptions as http_errors
+
 from config import email as _email_cfg
 from config import twofa as _twofa_cfg
 from core.infra import db
-from core.openai.account.account_export import setup_2fa
+from core.openai.account.account_export import MissingTotpSecretError, TwofaDeviceContextError, setup_2fa
+from core.openai.account.totp_enrollment import EnrollmentRefusal
+from core.openai.auth.sentinel_runner import SentinelSDKError
 from core.openai.transport.session import BrowserSession, close_browser_session
-from core.infra.proxy_utils import mask_proxy_url
+from core.infra.job_context import StopRequested
 
 logger = logging.getLogger(__name__)
 
@@ -106,13 +110,95 @@ def is_running(acc_id: int) -> bool:
         return int(acc_id) in _RUNNING
 
 
-def _append_log(email: str, line: str, *, clear: bool = False) -> None:
+def _append_log(email: str, line: str, *, clear: bool = False, level: int = logging.INFO) -> None:
     p = log_path(email)
     p.parent.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%H:%M:%S")
     mode = "w" if clear else "a"
     with p.open(mode, encoding="utf-8") as f:
-        f.write(f"{stamp} [INFO] {line}\n")
+        f.write(f"{stamp} [{logging.getLevelName(level)}] {line}\n")
+
+
+_SDK_CATEGORIES = frozenset({
+    "sdk_missing", "node_missing", "sdk_incompatible", "sdk_exec_failed", "closed", "timeout",
+    "protocol_error", "invalid_json", "unknown_message", "reuse", "invalid_flow", "flow_mismatch",
+    "requirements_missing", "no_requirements", "invalid_challenge", "solve_invalid",
+    "empty_main_token", "token_context_mismatch",
+})
+
+
+def _failure_result(exc: Exception, stage: str) -> dict:
+    """只交付本地分类和已知枚举；不序列化异常、响应或 SDK 消息。"""
+    failure_stage = getattr(exc, "twofa_stage", None)
+    if failure_stage in ("mfa_initial", "recover_secret", "enroll", "pending_secret", "activate",
+                         "reauth", "persist_token", "mfa_recheck"):
+        stage = failure_stage
+    fields = {"error_stage": stage, "exception_type": type(exc).__name__}
+    # 认证收尾可能用业务异常包装 HTTP 错误。只沿显式 cause 取证，不混入已处理的初查 401。
+    cause = exc
+    seen = set()
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        status = getattr(getattr(cause, "response", None), "status_code", None)
+        if type(status) is int and 100 <= status <= 599:
+            fields.setdefault("http_status", status)
+        if isinstance(cause, SentinelSDKError):
+            fields["sdk_stage"] = cause.stage if cause.stage in ("requirements", "solve", "protocol") else "unknown"
+            fields["sdk_category"] = cause.category if cause.category in _SDK_CATEGORIES else "unknown"
+            fields.update({
+                f"sdk_{key}": value for key, value in cause.diagnostics.items()
+                if key in SentinelSDKError.DIAGNOSTIC_FIELDS and type(value) is bool
+            })
+            break
+        cause = cause.__cause__
+
+    status = fields.get("http_status")
+    if "sdk_stage" in fields:
+        category = "sdk"
+    elif isinstance(exc, TwofaDeviceContextError):
+        category = "device_context"
+        if exc.reason in ("cookie_unavailable", "identity_changed"):
+            fields["device_context_reason"] = exc.reason
+    elif stage == "enroll" and isinstance(exc, EnrollmentRefusal) and exc.all_attempts_unwritten is True:
+        category = "rejected"
+    elif stage == "activate" and status is not None and status != 200:
+        category = "activation_failed"
+    elif stage in ("enroll", "activate"):
+        category = "write_unknown"
+    elif isinstance(exc, MissingTotpSecretError):
+        category = "local_secret_missing"
+    elif stage in ("persist_token", "pending_secret", "persist_secret", "recover_secret"):
+        category = "credential"
+    elif status in (401, 403):
+        category = "unauthorized" if status == 401 else "forbidden"
+    elif status == 429:
+        category = "rate_limit"
+    elif status is not None and status >= 500:
+        category = "server"
+    elif isinstance(exc, (http_errors.Timeout, http_errors.ConnectionError, TimeoutError, ConnectionError)):
+        category = "transport"
+    elif stage in ("mfa_initial", "mfa_recheck"):
+        category = "state_unknown"
+    else:
+        category = "unknown"
+
+    fields["failure_category"] = category
+    fields["error_code"] = f"{stage}_{category}"
+    fields["retryable"] = (stage in ("mfa_initial", "mfa_recheck")
+                           and category in ("rate_limit", "server", "transport"))
+    message = {
+        "write_unknown": "写入结果未知，请先核对远端状态",
+        "local_secret_missing": "远端已启用，但本地没有可恢复密钥",
+    }.get(category, "2FA 设置失败")
+    summary = " ".join(f"{key}={value}" for key, value in fields.items())
+    return {"ok": False, "status": "failed", "error": f"{message}（{summary}）", **fields}
+
+
+def _log_outcome(email: str, message: str, level: int = logging.INFO) -> None:
+    try:
+        _append_log(email, f"[2FA] {message}", level=level)
+    except Exception:
+        logger.warning("[2FA] 写入任务日志失败")
 
 
 def _run_twofa(
@@ -120,11 +206,11 @@ def _run_twofa(
     trigger: str, claim_id: str,
 ) -> dict:
     global _OUTSTANDING
-    fh: logging.FileHandler | None = None
     session: BrowserSession | None = None
     relay = None
-    root_logger = logging.getLogger()
-    thread_name = threading.current_thread().name
+    progress_logger = logging.getLogger(__package__)
+    handler = None
+    stage = "initialize"
     try:
         with _LOCK:
             while len(_RUNNING) >= _WORKERS or account_id in _RUNNING:
@@ -132,26 +218,21 @@ def _run_twofa(
             _RUNNING.add(int(account_id))
         if not db.mark_account_totp_setup_running(account_id, claim_id=claim_id):
             return {"ok": False, "status": "failed", "error": "账号已删除或 2FA 状态已被重置"}
-        log_file = log_path(email)
-        log_file.parent.mkdir(parents=True, exist_ok=True)
-        log_file.write_text("", encoding="utf-8")
-        fh = logging.FileHandler(str(log_path(email)), encoding="utf-8")
-        fh.setLevel(logging.DEBUG)
-        fh.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
-        fh.addFilter(lambda record: record.threadName == thread_name)
-        root_logger.addHandler(fh)
-        logger.info("[2FA] 开始后台设置：email=%s trigger=%s", email, trigger)
-        real_proxy, relay, proxy_source = _resolve_twofa_proxy(proxy)
+        _append_log(email, "[2FA] 开始后台设置")
+        # 只收录本任务的业务过程，排除会话详情、异常正文及其他并发任务。
+        thread_id = threading.get_ident()
+        handler = logging.FileHandler(log_path(email), encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", datefmt="%H:%M:%S"))
+        handler.addFilter(lambda record: (
+            record.thread == thread_id and record.name != __name__
+            and not record.exc_info and not record.stack_info
+            and isinstance(record.msg, str) and record.msg.startswith(("[2FA]", "[OAuth回调]"))
+        ))
+        progress_logger.addHandler(handler)
+        real_proxy, relay, _ = _resolve_twofa_proxy(proxy)
         identity = email.strip().lower()
         session = BrowserSession(proxy=real_proxy, fingerprint_seed=f"account:{identity}")
-        target_label = mask_proxy_url(getattr(session, "proxy_target", None) or session.proxy or "direct") or "direct"
-        transport_label = mask_proxy_url(session.proxy or "direct") or "direct"
-        _append_log(
-            email,
-            f"[2FA] 会话创建完成：target={target_label} transport={transport_label} "
-            f"source={proxy_source} device_id={session.device_id}",
-        )
-        _append_log(email, f"[2FA] 指纹摘要：{session.fingerprint_summary_text()}")
+        _append_log(email, "[2FA] 会话创建完成")
         credentials = db.get_account_credentials(email)
         registration_password = str(credentials.get("registration_password") or "").strip()
 
@@ -163,6 +244,7 @@ def _run_twofa(
             saved = db.get_account_credentials(email)
             return saved.get("pending_tfa_secret") or saved.get("totp_secret") or ""
 
+        stage = "setup"
         secret = setup_2fa(
             session,
             email,
@@ -172,28 +254,42 @@ def _run_twofa(
             try_existing_access_token=True,
             skip_if_mfa_enabled=True,
             on_already_enabled=recover_existing_secret,
+            bind_device_from_csrf=True,
         )
+        stage = "persist_secret"
         if not db.update_account_totp_secret(
             account_id,
             {"ok": True, "status": "success", "totp_secret": secret, "message": "2FA 设置完成"},
             claim_id=claim_id,
         ):
             return {"ok": False, "status": "failed", "error": "账号已删除或 2FA 状态已被重置"}
-        logger.info("[2FA] 完成：email=%s", email)
+        _log_outcome(email, "设置完成")
         return {"ok": True, "status": "success", "message": "2FA 设置完成"}
+    except StopRequested:
+        try:
+            db.update_account_totp_secret(
+                account_id, {"ok": False, "status": "failed", "error": "2FA 设置已停止"}, claim_id=claim_id,
+            )
+        except Exception as write_exc:
+            logger.error("[2FA] 写回停止状态失败: type=%s", type(write_exc).__name__)
+        _log_outcome(email, "设置已停止", logging.WARNING)
+        raise
     except Exception as exc:
-        result = {"ok": False, "status": "failed", "error": f"2FA 设置失败（{type(exc).__name__}）"}
+        result = _failure_result(exc, stage)
         try:
             db.update_account_totp_secret(account_id, result, claim_id=claim_id)
         except Exception as write_exc:
-            logger.error("[2FA] 写回失败状态失败: account_id=%s type=%s", account_id, type(write_exc).__name__)
-        try:
-            _append_log(email, f"[2FA] 失败：{result['error']}")
-        except Exception:
-            pass
-        logger.warning("[2FA] 后台异常：email=%s type=%s", email, type(exc).__name__)
+            logger.error("[2FA] 写回失败状态失败: type=%s", type(write_exc).__name__)
+        _log_outcome(email, result["error"], logging.ERROR)
+        logger.error("[2FA] %s", result["error"])
         return result
     finally:
+        if handler is not None:
+            progress_logger.removeHandler(handler)
+            try:
+                handler.close()
+            except OSError:
+                logger.warning("[2FA] 关闭任务日志失败")
         if session is not None:
             try:
                 close_browser_session(session)
@@ -202,12 +298,6 @@ def _run_twofa(
         if relay is not None:
             try:
                 relay.close()
-            except Exception:
-                pass
-        if fh is not None:
-            try:
-                root_logger.removeHandler(fh)
-                fh.close()
             except Exception:
                 pass
         with _LOCK:
@@ -256,7 +346,7 @@ def enqueue_account_totp_setup(
         claim_id = db.claim_account_totp_setup(acc_id=account_id, trigger=trigger)
         if claim_id is None:
             return {"accepted": False, "busy": True, "error": "该账号状态已变化或正在设置 2FA"}
-        _append_log(email, f"[2FA] 已入队 account_id={account_id} trigger={trigger}", clear=True)
+        _append_log(email, "[2FA] 已入队", clear=True)
         future = _EXECUTOR.submit(
             _run_twofa,
             account_id=account_id,

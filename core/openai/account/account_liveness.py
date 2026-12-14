@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Callable
 
 from core.infra import db
+from core.infra.job_context import StopRequested, check_stop_requested
+from core.openai.auth.auth_flow import AuthActions, AuthContext, AuthEntry, AuthPurpose, run_auth_flow
 from core.openai.transport.session import BrowserSession, HeaderProfile, close_browser_session
 from core.openai.codex.codex_oauth import _account_registration_password, _account_totp_secret, _account_totp_code
 from core.infra.humanize import delay as human_delay
@@ -20,6 +22,7 @@ from core.openai.auth.openai_auth import (
     validate_email_otp,
     verify_login_password,
     get_auth_continue_url,
+    get_auth_step,
     _extract_factor_id,
     _mfa_issue_challenge,
     _mfa_verify,
@@ -63,7 +66,7 @@ _SESSION_FINGERPRINT_KEYS = {
 
 
 def _is_retryable_network_error(exc: BaseException) -> bool:
-    if isinstance(exc, AccountUnusableError):
+    if isinstance(exc, (AccountUnusableError, StopRequested)):
         return False
     text = str(exc or "").lower()
     return any(h in text for h in _RETRYABLE_NETWORK_HINTS)
@@ -189,6 +192,7 @@ def _network_preflight_with_retry(
         # 正式 CSRF 的 403 已在 get_csrf_token 内部同会话重试并耗尽，外层不再重复。
         csrf_403_exhausted = False
         try:
+            check_stop_requested()
             _warm_login_fingerprint_context(session)
             login_referer = (
                 build_login_referer(session, email)
@@ -260,7 +264,10 @@ def _follow_continue_and_fetch(session: BrowserSession, continue_url: str, *, re
     max_attempts = 3
     for attempt in range(1, max_attempts + 1):
         try:
-            follow_oauth_callback(session, continue_url, referer=referer, user_initiated=True)
+            check_stop_requested()
+            follow_oauth_callback(
+                session, continue_url, referer=referer, user_initiated=True, raise_for_status=True,
+            )
             break
         except Exception as exc:
             if attempt >= max_attempts or not _is_retryable_network_error(exc):
@@ -276,6 +283,7 @@ def _follow_continue_and_fetch(session: BrowserSession, continue_url: str, *, re
 
     for attempt in range(1, max_attempts + 1):
         try:
+            check_stop_requested()
             return fetch_session(session)
         except Exception as exc:
             if attempt >= max_attempts or not _is_retryable_network_error(exc):
@@ -296,6 +304,8 @@ def _stored_access_token(email: str) -> str:
     try:
         account = db.get_account_by_email(email)
         return str((account or {}).get("access_token") or "").strip()
+    except StopRequested:
+        raise
     except Exception as exc:
         logger.debug("[查活] 读取已有 accessToken 失败，改走备用登录链：%s: %s", type(exc).__name__, exc)
         return ""
@@ -327,6 +337,8 @@ def _warm_authenticated_session(session: BrowserSession, access_token: str) -> N
         logger.info("[查活] 使用已有 accessToken 预热登录态...")
         authenticated_bootstrap(session, access_token, strict=False)
         logger.info("[查活] accessToken 预热完成，继续走 reauth OTP")
+    except StopRequested:
+        raise
     except Exception as exc:
         # strict=False 已经会吞掉大部分单接口错误；这里仅兜住初始化异常。
         logger.warning("[查活] accessToken 预热失败，继续走 reauth OTP：%s: %s", type(exc).__name__, str(exc)[:180])
@@ -354,12 +366,13 @@ def _validate_reauth_with_retry(
     otp_after_ts: float,
     max_otp_attempts: int = 3,
     email_source: str | None = None,
-) -> str:
-    """提交 reauth OTP；验证码错误时重新发送并重新取码。"""
+) -> dict:
+    """提交 reauth OTP，保留完整下一状态；验证码错误时重新发送并重新取码。"""
     current_otp: str | None = None
     last_exc: Exception | None = None
     for attempt in range(1, max_otp_attempts + 1):
         try:
+            check_stop_requested()
             if current_otp is None:
                 logger.info("[查活] 等待重认证 OTP：%s（第 %s/%s 次）", email, attempt, max_otp_attempts)
                 current_otp = wait_for_otp(
@@ -368,11 +381,8 @@ def _validate_reauth_with_retry(
                     email_source=email_source,
                 )
             human_delay("otp_input")
-            continue_url = get_auth_continue_url(_validate_reauth_otp(session, current_otp))
-            if not continue_url:
-                raise RuntimeError("重认证 OTP 验证响应缺少 continue_url")
-            return str(continue_url)
-        except AccountUnusableError:
+            return _validate_reauth_otp(session, current_otp)
+        except (AccountUnusableError, StopRequested):
             raise
         except Exception as exc:
             last_exc = exc
@@ -409,116 +419,36 @@ def _login_via_reauth(
     otp_after_ts: float,
     email_source: str | None = None,
 ) -> dict:
-    """按 2FA 已验证链路重新认证并刷新 ChatGPT session。"""
-    auth_url = _trigger_reauth_with_retry(session, email)
-    logger.info("[查活] reauth authorize URL 已获取")
-    human_delay("api")
-    final_url = _follow_reauth_with_retry(session, auth_url)
-    dead_code = detect_account_unusable_text(final_url)
-    if dead_code:
-        raise AccountUnusableError(f"账号已废弃（{dead_code}）", error_code=dead_code)
-    human_delay("navigate")
-    logger.info("[查活] 已跟随 reauth authorize URL，开始等待邮箱 OTP")
-    continue_url = _validate_reauth_with_retry(
-        session,
-        email,
-        otp_after_ts,
-        email_source=email_source,
-    )
-    logger.info("[查活] reauth OTP 验证通过，开始交换新 token")
+    """沿用查活重认证握手，不引入设置 2FA 的严格探测。"""
+    def initialize(ctx):
+        auth_url = _trigger_reauth_with_retry(session, email)
+        human_delay("api")
+        final_url = _follow_reauth_with_retry(session, auth_url)
+        dead_code = detect_account_unusable_text(final_url)
+        if dead_code:
+            raise AccountUnusableError(f"账号已废弃（{dead_code}）", error_code=dead_code)
+        human_delay("navigate")
+        return {"continue_url": final_url}
+
+    def otp(ctx):
+        result = _validate_reauth_with_retry(
+            session, email, otp_after_ts, email_source=email_source,
+        )
+        ctx.callback_referer = "https://auth.openai.com/email-verification"
+        return result
+
+    ctx = AuthContext(session, email, AuthPurpose.LIVENESS, AuthEntry.LIVENESS_REAUTH)
+    return run_auth_flow(ctx, AuthActions(
+        initialize=initialize, otp=otp,
+        finalize=_finalize_liveness_auth,
+    )).session_info
+
+
+def _finalize_liveness_auth(ctx: AuthContext) -> dict:
     human_delay("api")
     return _follow_continue_and_fetch(
-        session,
-        continue_url,
-        referer="https://auth.openai.com/email-verification",
+        ctx.session, get_auth_continue_url(ctx.state), referer=ctx.callback_referer,
     )
-
-
-def _login_via_email_otp(
-    session: BrowserSession,
-    email: str,
-    otp_after_ts: float,
-    email_source: str | None = None,
-) -> dict:
-    """完成邮箱 OTP 登录，并跟随 OAuth callback 后拉取 ChatGPT session。"""
-    validate_result = _validate_with_retry(
-        session,
-        email,
-        otp_after_ts,
-        email_source=email_source,
-    )
-    page = validate_result.get("page") if isinstance(validate_result, dict) else {}
-    page = page if isinstance(page, dict) else {}
-    page_type = str(page.get("type") or "")
-    continue_url = get_auth_continue_url(validate_result)
-    if not continue_url:
-        raise RuntimeError(f"OTP 登录成功但没有 OAuth continue_url: {validate_result}")
-    if "about-you" in str(continue_url) or page_type in {"about_you", "about-you"}:
-        raise RuntimeError(f"该邮箱登录后进入资料页，疑似不是完整已注册账号: page_type={page_type}, continue_url={continue_url}")
-    logger.info("[查活] 邮箱 OTP 验证完成，开始跟随 OAuth callback")
-    return _follow_continue_and_fetch(session, continue_url, referer="https://auth.openai.com/email-verification")
-
-
-def _login_via_password_or_otp(
-    session: BrowserSession,
-    email: str,
-    otp_after_ts: float,
-    email_source: str | None = None,
-    *, password: str, header_profile: HeaderProfile = HeaderProfile.STANDARD,
-) -> dict:
-    """使用入口选定的密码快照；如进入 MFA challenge 则自动用 TOTP 完成。"""
-    if not password:
-        logger.info("[查活] 未找到注册密码，继续使用邮箱 OTP：%s", email)
-        return _login_via_email_otp(
-            session,
-            email,
-            otp_after_ts,
-            email_source=email_source,
-        )
-
-    logger.info("[查活] 账号存在密码，优先走密码登录：%s", email)
-    password_result = verify_login_password(session, password, header_profile=header_profile)
-    continue_url = get_auth_continue_url(password_result)
-    page = password_result.get("page") if isinstance(password_result, dict) else {}
-    page = page if isinstance(page, dict) else {}
-    page_type = str(page.get("type") or "")
-
-    if "/mfa-challenge/" in continue_url or page_type == "mfa_challenge":
-        factor_id = _extract_factor_id(password_result, continue_url)
-        secret = _account_totp_secret(email)
-        if not factor_id:
-            raise RuntimeError(f"密码登录后进入 MFA 但未拿到 factor_id: {password_result}")
-        if not secret:
-            raise RuntimeError(f"密码登录后进入 MFA，但账号没有 totp_secret：{email}")
-        logger.info("[查活] 已进入 MFA challenge，开始提交 TOTP：%s factor_id=%s", email, factor_id)
-        _mfa_issue_challenge(session, factor_id, header_profile=header_profile)
-        code = _account_totp_code(email)
-        if not code:
-            raise RuntimeError(f"无法生成 TOTP 验证码：{email}")
-        mfa_result = _mfa_verify(session, factor_id, code, header_profile=header_profile)
-        mfa_continue_url = get_auth_continue_url(mfa_result) or continue_url
-        if not mfa_continue_url:
-            raise RuntimeError(f"MFA 验证成功但没有 continue_url: {mfa_result}")
-        return _follow_continue_and_fetch(
-            session,
-            mfa_continue_url,
-            referer=f"https://auth.openai.com/mfa-challenge/{factor_id}",
-        )
-
-    if "email-verification" in continue_url or page_type in {"email_verification", "email_otp_send"}:
-        logger.info("[查活] 密码登录后仍进入邮箱 OTP，继续完成邮箱验证：%s", email)
-        return _login_via_email_otp(
-            session,
-            email,
-            otp_after_ts,
-            email_source=email_source,
-        )
-
-    if continue_url:
-        logger.info("[查活] 密码登录直接给出回调地址，继续完成回调：%s", email)
-        return _follow_continue_and_fetch(session, continue_url, referer="https://auth.openai.com/log-in/password")
-
-    raise RuntimeError(f"密码登录成功但没有可用 continue_url: {password_result}")
 
 
 def _login_via_full_web_flow(
@@ -528,39 +458,75 @@ def _login_via_full_web_flow(
     email_source: str | None,
     fingerprint_state: dict,
 ) -> tuple[BrowserSession, dict]:
-    """按 plus 纯协议注册的 Web 登录序列建立一份全新登录态。"""
+    """创建完整登录会话；认证成功才将开放会话的所有权交给调用方。"""
     password = _account_registration_password(email)
-    header_profile = (
-        HeaderProfile.PASSWORD_TOTP_LOGIN if password else HeaderProfile.STANDARD
-    )
+    header_profile = HeaderProfile.PASSWORD_TOTP_LOGIN if password else HeaderProfile.STANDARD
     session, authorize_url = _network_preflight_with_retry(
-        email,
-        proxy,
-        fingerprint_state=fingerprint_state, header_profile=header_profile,
+        email, proxy, fingerprint_state=fingerprint_state, header_profile=header_profile,
     )
-    # 预检返回后本函数持有会话；只有成功返回才把释放责任移交给上层。
-    try:
-        otp_after_ts = time.time()
+    otp_after_ts = time.time()
+
+    def initialize(ctx):
         final_url = follow_authorize(session, authorize_url, header_profile=header_profile)
         dead_code = detect_account_unusable_text(final_url)
         if dead_code:
-            raise AccountUnusableError(
-                f"账号已废弃（{dead_code}）",
-                error_code=dead_code,
-            )
-        session_info = _login_via_password_or_otp(
-            session,
-            email,
-            otp_after_ts,
-            email_source=email_source, password=password, header_profile=header_profile,
-        )
-        return session, session_info
+            raise AccountUnusableError(f"账号已废弃（{dead_code}）", error_code=dead_code)
+        authorize_state = getattr(session, "registration_authorize_state", None)
+        payload = authorize_state.get("page") if isinstance(authorize_state, dict) else None
+        state = dict(payload) if isinstance(payload, dict) else {}
+        state.setdefault("continue_url", final_url)
+        # 保留登录入口优先验本地密码、无密码则使用邮箱 OTP 的原有选择。
+        # 未识别或不支持的落点直接交由共享循环阻断，不以本地密码推定落点。
+        if get_auth_step(state) in {"password", "otp"}:
+            return {
+                "page": {"type": "login_password" if password else "email_otp_verification"},
+                "landing_state": state,
+            }
+        return state
+
+    def verify_password(ctx):
+        result = verify_login_password(session, password, header_profile=header_profile)
+        ctx.callback_referer = "https://auth.openai.com/log-in/password"
+        return result
+
+    def otp(ctx):
+        result = _validate_with_retry(session, email, otp_after_ts, email_source=email_source)
+        ctx.callback_referer = "https://auth.openai.com/email-verification"
+        return result
+
+    def totp(ctx):
+        factor_id = _extract_factor_id(ctx.state, get_auth_continue_url(ctx.state))
+        if not factor_id:
+            raise RuntimeError("密码登录后进入 MFA 但未拿到 factor_id")
+        if not _account_totp_secret(email):
+            raise RuntimeError("密码登录后进入 MFA，但账号没有 totp_secret")
+        _mfa_issue_challenge(session, factor_id, header_profile=header_profile)
+        code = _account_totp_code(email)
+        if not code:
+            raise RuntimeError("无法生成 TOTP 验证码")
+        result = _mfa_verify(session, factor_id, code, header_profile=header_profile)
+        ctx.callback_referer = f"https://auth.openai.com/mfa-challenge/{factor_id}"
+        return result
+
+    try:
+        ctx = AuthContext(session, email, AuthPurpose.LIVENESS, AuthEntry.LIVENESS_LOGIN)
+        result = run_auth_flow(ctx, AuthActions(
+            initialize=initialize, password=verify_password if password else None,
+            otp=otp, totp=totp,
+            finalize=_finalize_liveness_auth,
+        ))
+        return session, result.session_info
     except BaseException:
-        try:
-            close_browser_session(session)
-        except Exception:
-            logger.warning("[查活] 登录失败后的会话清理异常", exc_info=True)
+        _close_liveness_session(session)
         raise
+
+
+def _close_liveness_session(session: BrowserSession) -> None:
+    """释放当前持有的一份会话；清理异常不覆盖原错误或已确认结果。"""
+    try:
+        close_browser_session(session)
+    except Exception:
+        logger.warning("[查活] 会话清理异常", exc_info=True)
 
 
 def log_path(email: str) -> Path:
@@ -585,6 +551,7 @@ def _validate_with_retry(
     last_exc: Exception | None = None
     for attempt in range(1, max_otp_attempts + 1):
         try:
+            check_stop_requested()
             if current_otp is None:
                 logger.info("[查活] 等待登录 OTP：%s（第 %s/%s 次）", email, attempt, max_otp_attempts)
                 current_otp = wait_for_otp(
@@ -594,6 +561,8 @@ def _validate_with_retry(
                 )
             result = validate_email_otp(session, current_otp, sentinel_header=None, so_header=None)
             return result
+        except StopRequested:
+            raise
         except EmailOtpInvalidError as exc:
             last_exc = exc
             if attempt >= max_otp_attempts:
@@ -712,10 +681,8 @@ def check_account_liveness(
                     "[查活] AT reauth 链临时失败，切换干净会话执行纯协议完整登录：%s",
                     str(reauth_exc)[:240],
                 )
-                try:
-                    close_browser_session(session)
-                except Exception:
-                    pass
+                old_session, session = session, None
+                _close_liveness_session(old_session)
                 session, session_info = _login_via_full_web_flow(
                     email,
                     failed_proxy,
@@ -761,10 +728,14 @@ def check_account_liveness(
             from core.openai.commerce.plan_check_service import _wait_for_rate_slot
             _wait_for_rate_slot()
             result["plan_result"] = check_account_plan(access_token, session=session)
+        except StopRequested:
+            raise
         except Exception as exc:
             result["plan_result"] = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
         return result
 
+    except StopRequested:
+        raise
     except AccountUnusableError as exc:
         code = getattr(exc, "error_code", "") or detect_account_unusable_text(str(exc)) or "account_deactivated"
         logger.warning("[查活] 已废号：%s %s", email, code)
@@ -780,10 +751,7 @@ def check_account_liveness(
         try:
             logger.info("[查活] 结束：%s", email)
             if session is not None:
-                try:
-                    close_browser_session(session)
-                except Exception:
-                    pass
+                _close_liveness_session(session)
             if fh is not None:
                 root_logger.removeHandler(fh)
                 try:

@@ -3,20 +3,40 @@ import re
 from urllib.parse import urlsplit
 
 
+# 只展示短路由名。动态段及其后缀可能是邮箱、一次性凭据或其他业务标识。
+_ROUTE_SEGMENT = re.compile(r"[a-z]{1,20}(?:[-_][a-z]{1,20}){0,3}(?:-?[0-9]{1,2})?")
+_VALUE_ROUTE = re.compile(r"(?:^|[-_])(?:challenge|token|code|key|secret|ticket|state|session|user|email|reset|invite|id)$")
+
+
 def safe_url(url) -> str:
-    """仅返回主机和路径，相对地址仅返回路径。"""
+    """只展示主机和可安全记录的路径，不回退到原始地址。"""
+    raw = str(url or "")
+    if not raw.isprintable():
+        return "<unknown-url>"
     try:
-        parts = urlsplit(str(url or ""))
+        parts = urlsplit(raw)
         host = parts.hostname
-        if parts.scheme and (parts.scheme not in {"http", "https"} or not host):
+        _ = parts.port  # 非法端口也视为解析失败。
+        if parts.scheme and parts.scheme not in {"http", "https"}:
             return "<unknown-url>"
-        if parts.netloc and not host:
+        if host:
+            if not re.fullmatch(r"[a-z0-9.:-]{1,253}", host):
+                return "<unknown-url>"
+        elif parts.scheme or parts.netloc or not parts.path.startswith("/"):
             return "<unknown-url>"
     except ValueError:
         return "<unknown-url>"
-    if host:
-        return f"[{host}]{parts.path}" if ":" in host else f"{host}{parts.path}"
-    return parts.path or "<unknown-url>"
+    prefix = f"[{host}]" if host and ":" in host else host or ""
+    segments = parts.path.split("/")
+    for i, segment in enumerate(segments):
+        if not segment:
+            continue
+        if (i > 8 or not _ROUTE_SEGMENT.fullmatch(segment)
+                or re.match(r"(?:token|secret|bearer|credential|private)[-_]", segment)):
+            return prefix + "/".join(segments[:i]) + "/<redacted>"
+        if i + 1 < len(segments) and _VALUE_ROUTE.search(segment):
+            return prefix + "/".join(segments[:i + 1]) + "/<redacted>"
+    return prefix + parts.path
 
 
 def response_summary(response) -> str:

@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 
 from core.infra.contracts.email_source import VALID_EMAIL_SOURCES
+from config.proxy import normalize_registration_ip_country
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _CONFIG_DIR = _PROJECT_ROOT / "config"
@@ -223,22 +224,30 @@ EDITABLE_FIELDS = [
     # ---- 浏览器地区画像 ----
     {
         "key": "BROWSER_LOCALE_PROFILE", "file": "browser.py", "type": "str", "group": "浏览器画像",
-        "label": "地区画像", "help": "应与代理出口地区一致；可选 jp/cn/us/sg。当前本地代理实测为日本东京，推荐 jp",
+        "label": "地区画像", "help": "仅非注册使用；注册语言与时区由注册 IP 国家决定。可选 jp/cn/us/sg",
     },
 
     {
         "key": "AUTO_BROWSER_LOCALE_FROM_IP", "file": "browser.py", "type": "bool", "group": "浏览器画像",
-        "label": "按出口IP自动画像", "help": "开启后每个 BrowserSession 会用当前代理出口 IP 自动选择语言/时区；失败时回退到地区画像",
+        "label": "按出口IP自动画像", "help": "仅非注册使用；按出口 IP 选择语言/时区，失败时回退到地区画像",
     },
     {
         "key": "IP_GEO_TIMEOUT", "file": "browser.py", "type": "float", "group": "浏览器画像",
-        "label": "IP定位超时(秒)", "help": "出口 IP 地理信息接口的单次请求超时；接口失败会自动回退，不影响注册",
+        "label": "IP定位超时(秒)", "help": "出口 IP 地理信息接口的单次请求超时；注册预检定位失败会停止，不领取邮箱",
     },
 
     # ---- 代理池 ----
     {
         "key": "PROXY_POOL", "file": "proxy.py", "type": "list_str_multiline", "group": "代理池",
         "label": "代理池(每行一个)", "help": "每行一个代理 URL，留空行会被忽略；为空则不使用代理",
+    },
+    {
+        "key": "REGISTRATION_IP_COUNTRY", "file": "proxy.py", "type": "str", "group": "代理池",
+        "label": "注册 IP 国家", "help": "注册前核对实际出口国家；不匹配时不会领取邮箱。",
+        "control": "select", "options": [
+            {"value": "US", "label": "美国"}, {"value": "JP", "label": "日本"},
+            {"value": "BR", "label": "巴西"}, {"value": "VN", "label": "越南"},
+        ],
     },
     {
         "key": "PLAN_CHECK_PROXY_MODE", "file": "proxy.py", "type": "str", "group": "代理池",
@@ -602,7 +611,9 @@ def get_config() -> list[dict]:
         source = path.read_text(encoding="utf-8") if path.exists() else ""
         fallback = _parse_value_from_source(source, key, field["type"])
 
-        if key in env_file_values:
+        if key == "REGISTRATION_IP_COUNTRY":
+            value = env_file_values.get(key, os.environ.get(key, fallback if fallback is not None else "BR"))
+        elif key in env_file_values:
             raw_env_value = env_file_values[key]
             if field["type"] == "list_str_multiline" and key in EXPLICIT_EMPTY_LIST_KEYS and str(raw_env_value).strip() == "":
                 value = []
@@ -613,7 +624,12 @@ def get_config() -> list[dict]:
         else:
             value = fallback
 
-        if field["type"] in ("str", "list_str_multiline"):
+        if key == "REGISTRATION_IP_COUNTRY":
+            try:
+                value = normalize_registration_ip_country(value)
+            except ValueError:
+                pass  # 保留非法配置供设置页显示错误并修复，不能默认为巴西。
+        elif field["type"] in ("str", "list_str_multiline"):
             value = _normalize_config_value(value, field["type"])
         item = dict(field)
         item["storage"] = "env"
@@ -769,7 +785,9 @@ def update_config(updates: dict) -> dict:
         if field is None:
             ignored.append(key)
             continue
-        if key == "EMAIL_SOURCE":
+        if key == "REGISTRATION_IP_COUNTRY":
+            formatted = normalize_registration_ip_country(value)
+        elif key == "EMAIL_SOURCE":
             formatted = normalize_email_source_value(value)
         else:
             formatted = _format_env_value(value, field["type"])

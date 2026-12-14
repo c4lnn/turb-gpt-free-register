@@ -13,17 +13,20 @@ import re
 import secrets
 import time
 from collections.abc import Mapping
+from copy import deepcopy
 from urllib.parse import parse_qs, urlparse, urljoin, urlsplit
 
 import pyotp
+from requests.exceptions import HTTPError
 
 from config import openai_protocol as _protocol_cfg
 from core.infra import job_context
+from core.infra.http_diagnostics import safe_url
 from core.openai.transport.session import (
     BrowserSession, HeaderProfile, attach_sentinel_credentials, reset_retryable_circuit,
 )
 from core.openai.auth.sentinel import build_sentinel_request_body
-from core.openai.auth.sentinel_runner import SentinelSDK
+from core.openai.auth.sentinel_runner import SentinelSDK, SentinelSDKError
 
 logger = logging.getLogger(__name__)
 
@@ -207,19 +210,6 @@ class AccountUnusableError(Exception):
         self.error_code = error_code
 
 
-class PasswordRejectedError(RuntimeError):
-    """已有账号登录密码被服务端明确拒绝。
-
-    仅当服务端响应明确表示密码不正确时抛出；429/403/5xx、网络错误以及
-    未知的 4xx 不得归入此类，以免误触发邮箱 OTP 回退。携带解析后的结构化
-    result（可能含服务端 advertise 的继续路径），供上层选择支持的 OTP 切换。
-    """
-
-    def __init__(self, message: str, result: dict | None = None):
-        super().__init__(message)
-        self.result = result or {}
-
-
 class PasswordRegistrationRejectedError(RuntimeError):
     """新号设密被服务端明确拒绝（例如 registration_disallowed）。"""
 
@@ -329,16 +319,6 @@ def _looks_like_json(resp) -> bool:
     return "json" in ctype.lower()
 
 
-# 登录密码被明确拒绝的结构化 error.code（保守集合；精确码待真实运行确认）。
-# 不含 invalid_credentials（也可能是非密码原因），不按"password+invalid"泛化正文。
-_PASSWORD_REJECTION_CODES = frozenset({
-    "invalid_password",
-    "password_incorrect",
-    "incorrect_password",
-    "wrong_password",
-    "password_rejected",
-})
-
 # 设置密码（user/register）被明确拒绝的结构化 error.code（保守集合）。
 # 不含 already exists（属账号已存在冲突，不是"可回退 OTP"的拒绝），不含 409 invalid_state。
 _REGISTRATION_REJECTION_CODES = frozenset({
@@ -346,16 +326,6 @@ _REGISTRATION_REJECTION_CODES = frozenset({
     "registration_not_allowed",
     "signup_disallowed",
 })
-
-
-def _is_explicit_password_rejection(status: int, body: str, code: str) -> bool:
-    """仅把明确的密码拒绝归为密码错误；限流/CF/5xx/网络/未知 4xx 一律不归。"""
-    if status not in (400, 401, 422):
-        return False
-    if code and code.strip().lower() in _PASSWORD_REJECTION_CODES:
-        return True
-    low = (body or "").lower()
-    return "incorrect password" in low or "wrong password" in low
 
 
 def _is_explicit_registration_rejection(status: int, body: str, code: str) -> bool:
@@ -520,14 +490,11 @@ def follow_authorize(
     # 仅记录落地 URL 与状态码，由 get_registration_state 按路径严格判定。
     session.registration_authorize_state = {
         "landing_url": final_url,
-        "status": int(getattr(resp, "status_code", 0) or 0),
+        "status": status,
+        "challenge": (getattr(resp, "headers", {}) or {}).get("cf-mitigated", "").strip().lower() == "challenge",
         "page": _try_response_json(resp) if _looks_like_json(resp) else {},
     }
-    landing = urlparse(final_url)
-    logger.info(
-        "[步骤4] 重定向完成, 最终落点: %s%s",
-        landing.netloc, landing.path,
-    )
+    logger.info("[步骤4] 重定向完成, 最终落点: %s", safe_url(final_url))
     return final_url
 
 
@@ -540,13 +507,29 @@ def request_sentinel_token(
         raise SentinelRequestError("Sentinel 设备上下文尚未初始化")
 
     profile = dict(getattr(session, "browser_profile", None) or {})
+    profile_snapshot = deepcopy(profile)
     cookie = session.auth_cookie_header() if hasattr(session, "auth_cookie_header") else ""
+    device_id = session.device_id
     with SentinelSDK(
-        flow=flow, device_id=session.device_id, browser_profile=profile,
+        flow=flow, device_id=device_id, browser_profile=profile,
         cookie=cookie, check_stop_requested=job_context.check_stop_requested,
     ) as sdk:
         request_p = sdk.requirements()
         body = build_sentinel_request_body(request_p, session.device_id, flow)
+        # 只比较构造出的请求与初始化快照；不改写输入，也不记录原始值。
+        request_context = json.loads(body)
+        current_cookie = session.auth_cookie_header() if hasattr(session, "auth_cookie_header") else ""
+        input_diagnostics = {
+            "input_device_id_changed": (type(request_context["id"]) is not str
+                                        or request_context["id"] != str(device_id)),
+            "input_flow_changed": (type(request_context["flow"]) is not str
+                                   or request_context["flow"] != str(flow)),
+            "input_cookie_changed": str(current_cookie) != str(cookie),
+            "input_profile_changed": profile_snapshot != (getattr(session, "browser_profile", None) or {}),
+        }
+        logger.info("[Sentinel] SDK 输入快照诊断：%s", " ".join(
+            f"{key}={value}" for key, value in input_diagnostics.items()
+        ))
         try:
             response = _request_with_proxy_retry(
                 session, f"Sentinel challenge:{flow}",
@@ -569,7 +552,14 @@ def request_sentinel_token(
             raise SentinelRequestError("Sentinel challenge 响应解析失败") from None
         if not isinstance(challenge, dict) or not isinstance(challenge.get("token"), str) or not challenge["token"].strip():
             raise SentinelRequestError("Sentinel challenge 响应缺少有效 token")
-        header, so_header = sdk.solve(challenge)
+        try:
+            header, so_header = sdk.solve(challenge)
+        except SentinelSDKError as exc:
+            exc.diagnostics.update(input_diagnostics)
+            logger.error("[Sentinel] SDK 返回诊断：%s", " ".join(
+                f"{key}={value}" for key, value in exc.diagnostics.items()
+            ))
+            raise
 
     result = dict(challenge)
     result.update({
@@ -1208,8 +1198,9 @@ def get_auth_step(result) -> str:
 
 
 def _classify_landing_path(landing_url: str, intent: str = "signup") -> tuple[str, str, bool]:
-    """按 OSS 的 authorize 落地 URL 子串及 intent 分类。"""
-    low_url = str(landing_url or "").strip().lower()
+    """只匹配最终路径，不把查询串或片段中的下一跳当作实际落点。"""
+    _, path = _url_host_path(landing_url)
+    low_url = path.lower()
     if "/create-account" in low_url or "/about-you" in low_url:
         return "new_password", "password", False
     if "/log-in" in low_url:
@@ -1238,7 +1229,7 @@ def _registration_state(
 
 
 def get_registration_state(session, landing_url, intent="signup", page_state=None) -> dict:
-    """仅按 OSS 落地 URL 分类；未知落地由 authorize_continue 探测。"""
+    """仅使用落点进行同步分类；未匹配时返回 unclassified_landing，不推测账号类型。"""
     authorize_state = getattr(session, "registration_authorize_state", None)
     authorize_state = authorize_state if isinstance(authorize_state, dict) else {}
     page = page_state if isinstance(page_state, dict) else authorize_state.get("page") or {}
@@ -1349,8 +1340,8 @@ def classify_email_verification_session_dump(dump_data: dict, fallback_url: str 
     return state
 
 
-def _classify_authorize_probe(data: dict, *, strict: bool = False) -> dict:
-    """按 OSS authorize_continue 响应映射认证状态；strict 用于拒绝未知慢路径落点。"""
+def _classify_authorize_probe(data: dict) -> dict:
+    """2FA 重认证仅接受可识别且不冲突的认证步骤。"""
     page = data.get("page") if isinstance(data.get("page"), dict) else {}
     payload = page.get("payload") if isinstance(page.get("payload"), dict) else {}
     page_type = str(page.get("type") or "").strip().lower()
@@ -1363,8 +1354,8 @@ def _classify_authorize_probe(data: dict, *, strict: bool = False) -> dict:
             **data,
             **_registration_state("existing", "workspace", page, continue_url, "authorize_continue"),
         }
-    if strict and auth_step == "unknown":
-        return _registration_state("existing", "unknown", page, continue_url, "authorize_continue")
+    if auth_step == "unknown":
+        raise RuntimeError("authorize_continue 返回未知登录落点")
 
     if page_type == "create_account_password" or "/create-account/password" in low_url:
         kind, step, otp_delivery_required = "new_password", "password", False
@@ -1378,36 +1369,23 @@ def _classify_authorize_probe(data: dict, *, strict: bool = False) -> dict:
         kind, step, otp_delivery_required = "existing", "password", False
     elif page_type == "mfa_challenge":
         kind, step, otp_delivery_required = "existing", "totp", False
-    elif strict:
-        kind, step, otp_delivery_required = "existing", "unknown", False
     else:
-        # 注册兼容路径保留 OSS 对未知 page.type 的 OTP 处理方式。
-        kind, step, otp_delivery_required = "existing", "otp", True
+        raise RuntimeError("authorize_continue 返回未知登录落点")
 
     return _registration_state(
         kind, step, page, continue_url, "authorize_continue", otp_delivery_required,
     )
 
 
-def probe_registration_state(
-    session,
-    email: str,
-    *,
-    strict: bool = False,
-    referer: str = "https://auth.openai.com/create-account",
-    screen_hint: str | None = None,
-    include_high_entropy: bool = False,
-) -> dict:
-    """用 authorize_continue 探测落点；strict 慢路径拒绝无效或未知响应。"""
+def probe_registration_state(session: BrowserSession, email: str) -> dict:
+    """仅用于 2FA 慢路径重认证，拒绝无效或未知响应。"""
     sentinel_resp = request_sentinel_token(session, "authorize_continue")
     sentinel_header, _ = build_sentinel_header(
         session, sentinel_resp, "authorize_continue", consume_so=False,
     )
-    headers = _build_auth_headers(session, referer=referer, include_high_entropy=include_high_entropy)
+    headers = _build_auth_headers(session, referer="https://auth.openai.com/create-account")
     attach_sentinel_credentials(headers, sentinel_header)
     payload = {"username": {"kind": "email", "value": email}}
-    if screen_hint is not None:
-        payload["screen_hint"] = screen_hint
     response = session.post(
         "https://auth.openai.com/api/accounts/authorize/continue",
         headers=headers,
@@ -1415,27 +1393,17 @@ def probe_registration_state(
         allow_redirects=False,
     )
     status = int(getattr(response, "status_code", 0) or 0)
-    if not strict and status >= 400:
-        response.raise_for_status()
     if status not in (200, 204):
         raise RuntimeError(f"authorize_continue 状态探测失败: HTTP {status}")
 
     try:
         data = response.json()
     except Exception:
-        if strict:
-            raise RuntimeError("authorize_continue 响应无法解析") from None
-        return _registration_state("new_password", "password", {}, "", "probe_parse_fallback")
+        raise RuntimeError("authorize_continue 响应无法解析") from None
     if not isinstance(data, dict):
-        if strict:
-            raise RuntimeError("authorize_continue 响应结构无效")
-        return _registration_state("new_password", "password", {}, "", "probe_parse_fallback")
+        raise RuntimeError("authorize_continue 响应结构无效")
     _sync_auth_page_from_data(session, data)
-    state = _classify_authorize_probe(data, strict=strict)
-    if strict and state["step"] == "unknown":
-        raise RuntimeError("authorize_continue 返回未知登录落点")
-    return state
-
+    return _classify_authorize_probe(data)
 
 
 
@@ -1601,18 +1569,10 @@ def verify_login_password(
         data=json.dumps({"password": password}),
         allow_redirects=False,
     )
-    if resp.status_code >= 400:
-        body_text = _response_text(resp)
-        code = _extract_error_code(resp)
+    if resp.status_code != 200:
         _raise_for_account_unusable_response(resp)
-        if _is_explicit_password_rejection(resp.status_code, body_text, code):
-            err_result = _try_response_json(resp)
-            _sync_auth_page_from_data(session, err_result)
-            raise PasswordRejectedError(
-                f"登录密码被服务端明确拒绝: status={resp.status_code} code={code or 'unknown'}",
-                result=err_result,
-            )
         resp.raise_for_status()
+        raise HTTPError(f"登录验密失败: HTTP {resp.status_code}", response=resp)
     data = resp.json()
     _sync_auth_page_from_data(session, data)
     return data
@@ -1724,7 +1684,7 @@ def verify_login_totp(
 
 
 def get_mfa_enabled(
-    session, access_token: str, *, include_high_entropy: bool = False,
+    session, access_token: str, *, include_high_entropy: bool = False, require_http_200: bool = False,
 ) -> bool:
     """读取服务端 MFA 状态。仅接受布尔 true/false；其他类型/缺失/解析失败 raise 未知。"""
     token = str(access_token or "").strip()
@@ -1744,15 +1704,24 @@ def get_mfa_enabled(
     resp = session.get(url, headers=headers)
     if resp.status_code != 200:
         resp.raise_for_status()
+        if require_http_200:
+            raise HTTPError("mfa_info 未返回 HTTP 200", response=resp)
+
+    def unknown(reason: str) -> RuntimeError:
+        error = RuntimeError(f"mfa_info {reason}，无法确认 2FA 状态")
+        if require_http_200:
+            error.response = resp
+        return error
+
     try:
         payload = resp.json()
+    except job_context.StopRequested:
+        raise
     except Exception:
-        raise RuntimeError("mfa_info 响应无法解析，无法确认 2FA 状态") from None
+        raise unknown("响应无法解析") from None
     if not isinstance(payload, dict) or "mfa_enabled" not in payload:
-        raise RuntimeError("mfa_info 响应缺少 mfa_enabled 字段，无法确认 2FA 状态")
-    value = payload.get("mfa_enabled")
-    if value is True:
-        return True
-    if value is False:
-        return False
-    raise RuntimeError("mfa_info 的 mfa_enabled 值不明确，无法确认 2FA 状态")
+        raise unknown("响应缺少 mfa_enabled 字段")
+    value = payload["mfa_enabled"]
+    if not isinstance(value, bool):
+        raise unknown("的 mfa_enabled 值不明确")
+    return value

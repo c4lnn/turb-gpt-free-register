@@ -13,11 +13,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from requests import Response
+from requests.exceptions import HTTPError
+
 from core.infra import db
 from core.mail import email_provider
 from core.openai.register import registration_service
-from core.openai.account import account_export, twofa_service
+from core.openai.account import account_export, totp_enrollment, twofa_service
 from core.openai.auth import openai_auth
+from core.openai.register import registration_flow
 from core.infra.sqlite_store import SQLiteRuntimeStore
 
 
@@ -231,11 +235,53 @@ class SaveRegistrationPasswordJsonTests(_JsonStoreTestCase):
         retry = registration_service.get_retry_info({"id": 999, "status": "failed",
             "email": "pending-pool@example.com", "account_id": pending_id})
         self.assertEqual(retry["display_status"], "failed")
-        self.assertEqual(retry["retry_action"], "registration")
+        self.assertIsNone(retry["retry_action"])
+        self.assertFalse(retry["retryable"], "中间凭据和 account_id 均不构成邮箱领取证据")
         email_provider.release_email_if_unconsumed("pending-pool@example.com", note="OTP failed")
         self.assertEqual(db.get_outlook_by_email("pending-pool@example.com")["status"], "failed")
         self.assertEqual(db.get_account_credentials("pending-pool@example.com")["registration_password"],
             "openai-password")
+
+    def test_failed_existing_login_preserves_formal_or_candidate_password_and_old_token(self):
+        import requests
+
+        for candidate in (False, True):
+            with self.subTest(candidate=candidate), \
+                    patch.dict(os.environ, {"RUNTIME_STORAGE_BACKEND": "json"}):
+                email = f"failed-login-{candidate}@example.test"
+                db.insert_account(email=email, access_token="old-token", totp_secret="stored-totp",
+                                  extra={"note": "keep"})
+                save_password = (db.save_registration_password_candidate if candidate
+                                 else db.save_registration_password)
+                save_password(email, "saved-password")
+                before = db.get_account_by_email(email)
+                response = requests.Response()
+                response.status_code = 401
+                error = requests.HTTPError("HTTP 401", response=response)
+                session = Mock(device_id="fixture-device", proxy="", browser_profile={})
+                with patch.object(registration_flow, "BrowserSession", return_value=session), \
+                        patch.object(registration_flow, "registration_preflight"), \
+                        patch.object(registration_flow, "human_delay"), \
+                        patch.object(registration_flow, "get_csrf_token", return_value="csrf"), \
+                        patch.object(registration_flow, "signin_openai", return_value="https://auth.openai.com/oauth/authorize"), \
+                        patch.object(registration_flow, "follow_authorize", return_value="https://auth.openai.com/log-in/password"), \
+                        patch.object(openai_auth, "verify_login_password", side_effect=error) as verify, \
+                        patch.object(registration_flow, "_finalize_registration_session") as finalize, \
+                        patch.object(db, "save_registration_password", wraps=db.save_registration_password) as promote:
+                    result = registration_flow.run_registration(email, "Test User", "1995-01-01")
+                self.assertFalse(result["success"])
+                self.assertFalse(result["registration"]["password_effective"])
+                self.assertFalse(result["retryable_round"])
+                verify.assert_called_once()
+                self.assertEqual(verify.call_args.args[1], "saved-password")
+                finalize.assert_not_called()
+                promote.assert_not_called()
+                self.assertEqual(db.get_account_by_email(email), before)
+                credentials = db.get_account_credentials(email)
+                self.assertEqual(credentials["registration_password_candidate" if candidate
+                                             else "registration_password"], "saved-password")
+                if candidate:
+                    self.assertFalse(credentials["registration_password"])
 
     def test_restart_migration_does_not_treat_password_as_complete_account(self):
         db.import_outlook_accounts([{"email": "restart@example.com", "password": "mail-only",
@@ -249,44 +295,57 @@ class SaveRegistrationPasswordJsonTests(_JsonStoreTestCase):
 
 class IndependentTwofaTokenPersistenceTests(_JsonStoreTestCase):
     def test_reauth_token_is_persisted_before_failed_enrollment(self):
-        email = "independent-twofa@example.test"
-        with patch.dict(os.environ, {"RUNTIME_STORAGE_BACKEND": "json"}):
-            account_id = db.insert_account(email=email, access_token="old-at",
-                                           extra={"registration_password": "saved-password"})
-            claim_id = db.claim_account_totp_setup(account_id)
-            session = Mock(proxy="", proxy_target="", device_id="standalone-device",
-                           blocked_until=0.0, blocked_reason="")
+        for failure in ("initial", "persist", "recheck", "enroll"):
+            email = f"independent-{failure}@example.test"
+            with self.subTest(failure=failure), patch.dict(os.environ, {"RUNTIME_STORAGE_BACKEND": "json"}):
+                account_id = db.insert_account(email=email, access_token="old-at",
+                                               extra={"registration_password": "saved-password"})
+                before = db.get_account_by_email(email)
+                claim_id = db.claim_account_totp_setup(account_id)
+                seen = []
 
-            def fail_enrollment(_session, token):
-                self.assertEqual(token, "fresh-reauth-at")
-                self.assertEqual(db.get_account_by_email(email)["access_token"], token)
-                raise RuntimeError("enrollment rejected")
+                def query(_session, token, **kwargs):
+                    seen.append((token, db.get_account_by_email(email)["access_token"]))
+                    if token == "old-at" or failure == "recheck":
+                        response = Response()
+                        response.status_code = 503 if failure == "initial" else 401
+                        raise HTTPError(response=response)
+                    return False
 
-            with patch.object(twofa_service, "BrowserSession", return_value=session), \
-                    patch.object(twofa_service, "_resolve_twofa_proxy", return_value=("", None, "direct")), \
-                    patch.object(twofa_service, "_LOG_DIR", Path(self.tempdir.name) / "logs"), \
-                    patch.object(twofa_service, "_RUNNING", set()), \
-                    patch.object(twofa_service, "_OUTSTANDING", 1), \
-                    patch("core.openai.auth.chatgpt_bootstrap.authenticated_bootstrap"), \
-                    patch.object(openai_auth, "get_mfa_enabled", side_effect=[RuntimeError("expired token"), False]), \
-                    patch.object(account_export, "_trigger_reauth_with_retry", return_value="auth-url"), \
-                    patch.object(account_export, "_follow_reauth_with_retry"), \
-                    patch.object(openai_auth, "probe_registration_state", return_value={
-                        "continue_url": "https://chatgpt.com/api/auth/callback/openai",
-                    }), \
-                    patch.object(account_export, "follow_oauth_callback"), \
-                    patch.object(account_export, "fetch_session", return_value={"accessToken": "fresh-reauth-at"}), \
-                    patch.object(account_export, "_enroll_totp", side_effect=fail_enrollment), \
-                    patch.object(account_export, "human_delay"):
-                result = twofa_service._run_twofa(
-                    account_id=account_id, email=email, access_token="old-at", proxy=None,
-                    trigger="manual", claim_id=claim_id,
-                )
-            self.assertEqual(result["status"], "failed")
-            stored = db.get_account_by_email(email)
-            self.assertEqual(stored["access_token"], "fresh-reauth-at")
-            self.assertEqual(stored["totp_setup_status"], "failed")
-            self.assertEqual(db.get_account_credentials(email)["registration_password"], "saved-password")
+                def fail_enrollment(_session, token, **kwargs):
+                    seen.append((token, db.get_account_by_email(email)["access_token"]))
+                    raise RuntimeError("enrollment rejected")
+
+                update = db.update_account_access_token
+                with patch.object(twofa_service, "BrowserSession"), \
+                        patch.object(twofa_service, "_resolve_twofa_proxy", return_value=("", None, "direct")), \
+                        patch.object(twofa_service, "_LOG_DIR", Path(self.tempdir.name) / "logs"), \
+                        patch.object(twofa_service, "_RUNNING", set()), patch.object(twofa_service, "_OUTSTANDING", 1), \
+                        patch.object(db, "update_account_access_token", side_effect=(lambda *_: False) if failure == "persist" else update), \
+                        patch.object(openai_auth, "get_mfa_enabled", side_effect=query), \
+                        patch.object(account_export, "run_auth_flow", return_value=Mock(access_token="new-at")) as auth, \
+                        patch.object(totp_enrollment, "_enroll_totp", side_effect=fail_enrollment), \
+                        patch.object(account_export, "human_delay"):
+                    result = twofa_service._run_twofa(account_id=account_id, email=email, access_token="old-at",
+                                                       proxy=None, trigger="manual", claim_id=claim_id)
+                refreshed = failure in ("recheck", "enroll")
+                expected = [("old-at", "old-at")]
+                if refreshed:
+                    expected.append(("new-at", "new-at"))  # 状态复查
+                if failure == "enroll":
+                    expected.append(("new-at", "new-at"))  # 登记
+                self.assertEqual(seen, expected)
+                self.assertEqual(result["error_stage"], {
+                    "initial": "mfa_initial", "persist": "persist_token", "recheck": "mfa_recheck", "enroll": "enroll",
+                }[failure])
+                self.assertEqual(auth.call_count, int(failure != "initial"))
+                self.assertEqual(result["status"], "failed")
+                stored = db.get_account_by_email(email)
+                self.assertEqual(stored["access_token"], "new-at" if refreshed else "old-at")
+                self.assertEqual(stored["totp_setup_status"], "failed")
+                for key in ("live_check_status", "live_check_ok", "token_expired"):
+                    self.assertEqual(stored.get(key), before.get(key))
+                self.assertEqual(db.get_account_credentials(email)["registration_password"], "saved-password")
 
 
 class UpdateJobRegistrationTests(_JsonStoreTestCase):
@@ -296,7 +355,7 @@ class UpdateJobRegistrationTests(_JsonStoreTestCase):
             "account_kind": "new_password", "auth_step": "password",
             "authenticated": False, "password_effective": False,
             "credential_persistence": "not_attempted", "account_saved": False,
-            "twofa_status": "not_attempted", "password_rejected": False,
+            "twofa_status": "not_attempted",
         })
         db.update_job(job["id"], registration={"password_effective": True, "authenticated": True})
 
